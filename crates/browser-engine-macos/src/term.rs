@@ -510,11 +510,14 @@ impl NxTermView {
         let Some((_, _, fonts)) = fonts.as_ref() else {
             return;
         };
+        // A screen repeats a few styles across hundreds of spans: build each style's attributes once per draw.
+        let mut styles = std::collections::HashMap::new();
         for span in &paint.spans {
             let font = &fonts[span.font.min(3)];
             let text_h = font.ascender() - font.descender() + font.leading();
-            let attributes = text_attributes(font, span.color, span.underline, span.strike);
-            let text = unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(&span.text), &attributes) };
+            let key = (span.font.min(3), span.color.map(f64::to_bits), span.underline, span.strike);
+            let attributes = styles.entry(key).or_insert_with(|| text_attributes(font, span.color, span.underline, span.strike));
+            let text = unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(&span.text), attributes) };
             text.drawAtPoint(NSPoint::new(span.x, span.y + ((paint.line_h - text_h) / 2.).round()));
         }
     }

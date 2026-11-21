@@ -797,15 +797,16 @@ pub(crate) fn panel_owner(window: &NSWindow) -> Option<isize> {
 /// at the build, and a new one alone rebuilds nothing.
 pub(crate) fn embed(window_no: isize, key: &str, container: &NSView, width: f64, stretch: bool, content: &Node) -> Embedded {
     let mtm = MainThreadMarker::new().expect("embedded views live on the main thread");
+    // Most frames change nothing: answer that before cloning the tree.
+    if EMBEDS.with_borrow(|embeds| embeds.get(key).is_some_and(|surface| (stretch || surface.width == width) && surface.content == *content)) {
+        return Embedded::Same;
+    }
     let (mut shape, mut values) = (content.clone(), Vec::new());
     flatten(&mut shape, &mut values);
     // A window resize changes tab widths, and the labels cut to fit them, every frame: rebuilding the views for
     // that took most of each frame.
     let kept = EMBEDS.with_borrow_mut(|embeds| {
         let surface = embeds.get_mut(key).filter(|surface| stretch || surface.width == width)?;
-        if surface.content == *content {
-            return Some(Embedded::Same);
-        }
         let fits = surface.shape == shape && surface.patches.len() == values.len();
         (fits && surface.patches.iter().zip(&values).all(|(patch, value)| patch.as_ref().is_some_and(|patch| patch.apply(value)))).then(|| {
             surface.content = content.clone();

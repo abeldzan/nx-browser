@@ -6,7 +6,7 @@ use anyhow::{bail, Context};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tokio::task::JoinHandle;
+use std::thread::JoinHandle;
 
 const LATEST: &str = "https://api.github.com/repos/abeldzan/nx-browser/releases/latest";
 const ASSET: &str = "NxBrowser.dmg";
@@ -34,7 +34,7 @@ pub fn installed_bundle() -> Option<PathBuf> {
 
 /// The latest release when it is newer than this build.
 pub fn check() -> JoinHandle<anyhow::Result<Option<Release>>> {
-    crate::download::runtime().spawn_blocking(|| {
+    std::thread::spawn(|| {
         let response = ureq::get(LATEST)
             .set("User-Agent", &format!("NxBrowser/{VERSION}"))
             .set("Accept", "application/vnd.github+json")
@@ -86,7 +86,7 @@ pub fn clear_staging() {
 
 /// Downloads, checks and unpacks `release` into the caches folder; returns the staged `.app`.
 pub fn prepare(release: Release) -> JoinHandle<anyhow::Result<PathBuf>> {
-    crate::download::runtime().spawn_blocking(move || {
+    std::thread::spawn(move || {
         let bundle = installed_bundle().context("Not running from an app bundle")?;
         let folder = bundle.parent().context("App bundle has no folder")?;
         let probe = folder.join(".nxbrowser-update-probe");

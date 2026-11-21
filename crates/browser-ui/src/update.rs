@@ -127,9 +127,9 @@ fn set(status: Status) {
     crate::notify_all();
 }
 
-/// A background task's result, its panic or cancellation included.
-fn join<T, E: std::error::Error + Send + Sync + 'static>(task: impl std::future::Future<Output = Result<anyhow::Result<T>, E>>) -> anyhow::Result<T> {
-    futures::executor::block_on(task)?
+/// A background task's result, its panic included.
+fn join<T>(task: std::thread::JoinHandle<anyhow::Result<T>>) -> anyhow::Result<T> {
+    task.join().map_err(|_| anyhow::anyhow!("The update task crashed"))?
 }
 
 fn toast(message: impl Into<String>) {

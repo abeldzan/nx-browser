@@ -500,7 +500,7 @@ define_class!(
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
         unsafe fn webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             parameters: &objc2_web_kit::WKOpenPanelParameters,
             _frame: &objc2_web_kit::WKFrameInfo,
             completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
@@ -508,8 +508,16 @@ define_class!(
             let panel = NSOpenPanel::openPanel(MainThreadMarker::from(self));
             panel.setAllowsMultipleSelection(parameters.allowsMultipleSelection());
             panel.setCanChooseDirectories(parameters.allowsDirectories());
-            let urls = (panel.runModal() == NSModalResponseOK).then(|| panel.URLs());
-            completion_handler.call((urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut()),));
+            let (picked, done) = (panel.clone(), completion_handler.copy());
+            let handler = RcBlock::new(move |response: isize| {
+                let urls = (response == NSModalResponseOK).then(|| picked.URLs());
+                done.call((urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut()),));
+            });
+            // A sheet on the page's window: an app-modal panel blocked every window and let timers re-enter.
+            match web_view.window() {
+                Some(window) => panel.beginSheetModalForWindow_completionHandler(&window, &handler),
+                None => panel.beginWithCompletionHandler(&handler),
+            }
         }
 
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]

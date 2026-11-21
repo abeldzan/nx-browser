@@ -21,7 +21,8 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -1526,9 +1527,9 @@ impl BrowserWindow {
         self.suggestion = None;
         self.suggest_seq += 1;
         if let Some(template) = template.filter(|_| !typed.trim().is_empty()) {
-            let (fetch, seq, no) = (fetch_suggestions(template, typed.trim()), self.suggest_seq, self.shell.number());
+            let (query, seq, no) = (typed.trim().to_string(), self.suggest_seq, self.shell.number());
             std::thread::spawn(move || {
-                let found = futures::executor::block_on(fetch).unwrap_or_default();
+                let found = fetch_suggestions(template, &query);
                 crate::later(no, move |view| {
                     if !view.address_focused || view.suggest_seq != seq {
                         return;
@@ -1910,8 +1911,18 @@ impl BrowserWindow {
                     view.close_palette();
                 });
             });
-            // Shortcuts and finished page clicks run at once rather than on the next tick.
-            self.engine.on_wake(move || crate::later(no, BrowserWindow::tick));
+            // Shortcuts and finished page clicks run at once rather than on the next tick; a burst of page events
+            // queues one tick (and one frame), not one each.
+            let queued = Arc::new(AtomicBool::new(false));
+            self.engine.on_wake(move || {
+                if !queued.swap(true, Ordering::AcqRel) {
+                    let queued = queued.clone();
+                    crate::later(no, move |view| {
+                        queued.store(false, Ordering::Release);
+                        view.tick();
+                    });
+                }
+            });
             let effects = self.model.lock().take_effects();
             self.apply(effects);
         }
@@ -2244,9 +2255,10 @@ impl BrowserWindow {
         self.sync_find();
         self.sync_toast();
         self.update_dock();
-        let tabs = self.model.lock().session_tabs().into_iter().cloned().collect::<Vec<_>>();
-        let active_session = self.model.lock().active_session_id.clone();
-        let all_tabs = self.model.lock().tabs.clone();
+        let (tabs, active_session, all_tabs) = {
+            let model = self.model.lock();
+            (model.session_tabs().into_iter().cloned().collect::<Vec<_>>(), model.active_session_id.clone(), model.tabs.clone())
+        };
 
         // Keep layouts of every open tab, not just this session's, so switching profile and back keeps them.
         let live_ids = all_tabs.iter().map(|tab| tab.id.as_str()).collect::<HashSet<_>>();
@@ -2268,7 +2280,7 @@ impl BrowserWindow {
         // Before the window strips are built, so a click on a tab shows its address field in this very frame: a
         // notify from inside render asks for no further frame, and the field waited for the next event.
         self.request_address_focus();
-        self.sync_bars();
+        self.sync_bars(&tabs);
         if let Some(own) = self.model.detached.clone().filter(|_| self.close_window) {
             // Its last tab closed: the window and its space go, tabs and all.
             forget_detached(&mut self.model.shared.lock().unwrap_or_else(PoisonError::into_inner), &own, true);
@@ -2431,7 +2443,7 @@ impl BrowserWindow {
     }
 
     /// Builds every piece of native chrome for this frame, and drops what is no longer shown.
-    fn sync_bars(&mut self) {
+    fn sync_bars(&mut self, tabs: &[browser_core::Tab]) {
         let mut pop = crate::native::Pop::bar();
         let mut bars = Vec::new();
         self.drag_items.clear();
@@ -2444,10 +2456,9 @@ impl BrowserWindow {
             self.engine.place_traffic_lights((12., 8.), false);
         }
         self.sync_toolbar(&mut pop, &mut bars);
-        let tabs = self.model.lock().session_tabs().into_iter().cloned().collect::<Vec<_>>();
-        self.sync_spaces(&mut pop, &mut bars, &tabs);
-        self.sync_frames(&mut pop, &tabs);
-        self.sync_drag_views(&mut bars, &tabs);
+        self.sync_spaces(&mut pop, &mut bars, tabs);
+        self.sync_frames(&mut pop, tabs);
+        self.sync_drag_views(&mut bars, tabs);
         self.engine.keep_bars(&bars);
         self.bar_actions = pop.actions;
     }
