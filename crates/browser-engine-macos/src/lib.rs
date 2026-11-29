@@ -21,6 +21,6 @@ pub use updates::on_check_for_updates;
 pub use vault::{authenticate, vault_key};
 pub use extensions::{Extensions, SCHEME as EXTENSION_SCHEME};
 pub use frame::FrameStyle;
-pub use shell::{activate, choose_path, key_window, quit, run, save_path, AppHost, ShellWindow, WindowHost};
+pub use shell::{activate, choose_folder_or_file, choose_path, key_window, quit, run, save_path, AppHost, ShellWindow, WindowHost};
 pub use term::{cell_size, clipboard_text, set_clipboard_text, Keystroke, Modifiers, MouseButton, TermHost, TermImage, TermInput, TermPaint, TermSpan, TermSurface};
 pub use webkit::{LiveTab, MacEngine};

@@ -54,6 +54,8 @@ pub struct Settings {
     pub detached_spaces: Vec<String>,
     /// Hidden spaces each holding one window torn off into an OS window of its own; never shown as spaces.
     pub detached_windows: Vec<String>,
+    /// Where along the stage's foot (0 left, 1 right) the minimized windows' shelf sits; the user drags it.
+    pub shelf_at: f64,
     /// Monospace font family for terminal tabs.
     pub terminal_font: String,
     pub terminal_font_size: f64,
@@ -110,6 +112,7 @@ impl Default for Settings {
             site_zoom: BTreeMap::new(),
             detached_spaces: Vec::new(),
             detached_windows: Vec::new(),
+            shelf_at: 0.5,
             terminal_font: "Menlo".into(),
             terminal_font_size: 12.0,
             terminal_line_height: 1.35,

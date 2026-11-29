@@ -43,9 +43,10 @@ Inspired by Arc, Vivaldi and Zen. You can:
 - search other sites with **bangs**: `!yt lofi`, `!gh gpui`, `!w rust`, `!mdn fetch`, `!crates serde`, `!claude …` and 20 more
 
 ### Extensions
-- **Chrome Web Store extensions run unmodified** on WebKit's native web extension runtime (the one Safari uses), MV2 and MV3. Install from the store page, by pasting a link or ID, or load an unpacked folder.
-- Popups open as native popovers. Options pages and side panels open as floating windows. Extensions can be pinned to the title bar.
+- **Chrome Web Store extensions run unmodified** on WebKit's native web extension runtime (the one Safari uses), MV2 and MV3. Install from the store page, by pasting a link or ID, or load a `.crx` file or unpacked folder from disk.
+- Popups open as native popovers. Options pages and side panels open as floating windows. Extensions can be pinned to the sidebar (the title bar in a torn-off window).
 - Extensions are enabled per profile, and so is their storage.
+- Native messaging works with the helpers desktop apps install for Chrome (password managers and the like), and extensions can replace the new tab page.
 
 ### Password manager
 - Offers to save and update passwords when you sign in, and autofills them later.
@@ -154,7 +155,7 @@ The original spec is in `plan.md`, and progress against it is tracked in `IMPLEM
 
 - **macOS only.** The engine sits behind a trait, but WebKit on macOS is the only backend so far.
 - **No passkeys.** WebAuthn in `WKWebView` needs an Apple entitlement that is only granted to paid developer accounts.
-- **Some extension APIs are missing**: `chrome.contextMenus`, runtime `action.setIcon` / `setTitle`, and WebSockets from extension service workers. For example, Bitwarden's live sync falls back to periodic sync.
+- **Some extension APIs are stubs.** WebKit lacks `bookmarks`, `history`, `topSites`, `sessions`, `browsingData`, `proxy` and a few others; extensions that ask for them keep running, but reads come back empty and changes fail with an error. The action button has no right-click menu and shows no `setTitle` tooltip.
 - Ad blocking only blocks network requests. It does not hide page elements.
 - The Web Inspector is Safari's (Develop menu). There is no in-app DevTools.
 

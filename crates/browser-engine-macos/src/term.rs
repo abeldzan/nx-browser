@@ -1,11 +1,12 @@
 //! A terminal tab's screen: an AppKit view that draws what the terminal hands it (cell backgrounds, text runs,
-//! images) and hands keys, the mouse, drops and copy/paste back. The engine places it like a page.
+//! images) over a native material, and hands keys, the mouse, drops and copy/paste back. The engine places it like a
+//! page.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use browser_engine::EngineEvent;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
 use objc2_app_kit::{
@@ -13,7 +14,8 @@ use objc2_app_kit::{
     NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags, NSFont, NSFontAttributeName, NSFontDescriptor,
     NSFontFamilyAttribute, NSFontManager, NSFontTraitMask, NSFontWeightRegular, NSForegroundColorAttributeName,
     NSResponder, NSStrikethroughStyleAttributeName, NSAttributedStringNSStringDrawing, NSTextInputClient, NSTrackingArea,
-    NSTrackingAreaOptions, NSUnderlineStyle, NSUnderlineStyleAttributeName, NSView,
+    NSTrackingAreaOptions, NSUnderlineStyle, NSUnderlineStyleAttributeName, NSView, NSAutoresizingMaskOptions,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectView,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSNotFound, NSNumber, NSPoint, NSRange,
@@ -124,7 +126,6 @@ pub struct TermPaint {
     pub size: f64,
     /// Row height; text is centred in it.
     pub line_h: f64,
-    pub background: [f64; 4],
     /// Cell backgrounds, selection and cursor bars: (x, y, width, height, colour).
     pub rects: Vec<(f64, f64, f64, f64, [f64; 4])>,
     pub spans: Vec<TermSpan>,
@@ -167,10 +168,15 @@ define_class!(
             true
         }
 
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            if let Some(paint) = self.ivars().host.paint() {
-                self.draw(&paint);
+        /// Its material and canvas are only for show: presses, the pointer and drops are the screen's.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, point: NSPoint) -> *mut NSView {
+            let frame = self.frame();
+            let inside = point.x >= frame.origin.x && point.y >= frame.origin.y && point.x < frame.origin.x + frame.size.width && point.y < frame.origin.y + frame.size.height;
+            if inside && !self.isHidden() {
+                (self as *const Self).cast_mut().cast()
+            } else {
+                std::ptr::null_mut()
             }
         }
 
@@ -370,8 +376,33 @@ define_class!(
     }
 );
 
-/// A terminal's screen view, placed by `MacEngine::set_screen`.
-pub struct TermSurface(Retained<NxTermView>);
+define_class!(
+    /// Draws its screen's paint over the screen's material: the screen itself paints no background.
+    #[unsafe(super(NSView, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NxTermCanvas"]
+    #[ivars = Weak<NxTermView>]
+    struct NxTermCanvas;
+
+    impl NxTermCanvas {
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            if let Some(screen) = self.ivars().load() {
+                if let Some(paint) = screen.ivars().host.paint() {
+                    screen.draw(&paint);
+                }
+            }
+        }
+    }
+);
+
+/// A terminal's screen view, placed by `MacEngine::set_screen`, and the canvas it draws in.
+pub struct TermSurface(Retained<NxTermView>, Retained<NxTermCanvas>);
 
 impl TermSurface {
     pub fn new(host: Box<dyn TermHost>) -> Option<Self> {
@@ -382,12 +413,21 @@ impl TermSurface {
         let area = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(mtm.alloc(), NSRect::ZERO, options, Some(&view), None) };
         view.addTrackingArea(&area);
         view.registerForDraggedTypes(&NSArray::from_slice(&[ns_string("public.file-url").as_ref()]));
-        Some(Self(view))
+        // The window title strips' material, so a terminal reads as one native surface with its strip.
+        let material = NSVisualEffectView::new(mtm);
+        material.setMaterial(NSVisualEffectMaterial::Sidebar);
+        material.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+        let canvas: Retained<NxTermCanvas> = unsafe { msg_send![super(NxTermCanvas::alloc(mtm).set_ivars(Weak::from_retained(&view))), initWithFrame: NSRect::ZERO] };
+        for child in [Retained::into_super(material), Retained::into_super(canvas.clone())] {
+            child.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+            view.addSubview(&child);
+        }
+        Some(Self(view, canvas))
     }
 
     /// Draws it again soon, with what the host paints then.
     pub fn redraw(&self) {
-        self.0.setNeedsDisplay(true);
+        self.1.setNeedsDisplay(true);
     }
 
     pub(crate) fn view(&self, tab_id: &str) -> Retained<NSView> {
@@ -489,8 +529,6 @@ impl NxTermView {
             ns_color(color).setFill();
             NSBezierPath::fillRect(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)));
         };
-        let bounds = self.bounds();
-        fill(0., 0., bounds.size.width, bounds.size.height, paint.background);
         for &(x, y, w, h, color) in &paint.rects {
             fill(x, y, w, h, color);
         }

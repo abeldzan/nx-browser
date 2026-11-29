@@ -33,6 +33,9 @@ pub struct FrameStyle {
     pub alpha: f64,
     /// The focused window. The others look inactive as macOS windows do: their strip dimmed, its material inactive.
     pub active: bool,
+    /// Its page reaches up under the strip, so the strip blurs the page (as Safari's toolbar does) rather than the
+    /// desktop.
+    pub over_page: bool,
 }
 
 /// How far the rims reach in from the shell's edge.
@@ -271,6 +274,10 @@ impl NxFrameView {
             self.ivars().strip.setFrame(strip);
             // 1pt in from the top and sides, leaving the window's ring drawn beneath it showing.
             self.ivars().material.setFrame(NSRect::new(NSPoint::new(grip + 1., grip + 1.), NSSize::new((shell.width - 2.).max(0.), (style.title_h - 1.).max(0.))));
+        }
+        let blending = if style.over_page { NSVisualEffectBlendingMode::WithinWindow } else { NSVisualEffectBlendingMode::BehindWindow };
+        if self.ivars().material.blendingMode() != blending {
+            self.ivars().material.setBlendingMode(blending);
         }
         if let Some(layer) = self.ivars().material.layer().filter(|layer| layer.cornerRadius() != style.radius - 1.) {
             layer.setCornerRadius(style.radius - 1.);

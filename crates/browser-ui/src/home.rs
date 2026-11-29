@@ -1,13 +1,23 @@
 //! The new tab page: native views the engine puts where a blank tab's page would go.
 
 use crate::native::{text, title, Initial, Ink, Node, Pop, Weight, HOME_QUERY};
-use crate::window::{paint, site_host, site_image, BrowserWindow, Popover};
+use crate::settings::menu_item;
+use crate::window::{site_host, site_image, BrowserWindow, Popover};
 use browser_core::Bookmark;
 use browser_engine::WebEngine;
 use std::collections::HashSet;
+use std::rc::Rc;
+
+/// A row a tile's menu adds after the common ones; shared, as the menu is built again on each right-click.
+type Extra = Rc<dyn Fn(&mut BrowserWindow)>;
 
 /// Bookmarks along the top before the rest collapse into "N more".
 const BAR_MARKS: usize = 12;
+/// The search capsule's height.
+const FIELD_H: f64 = 48.;
+/// A tile's width, and the side of the card its icon sits on.
+const TILE_W: f64 = 92.;
+const TILE_CARD: f64 = 64.;
 
 impl BrowserWindow {
     /// Builds the new tab page of every blank tab in this space, and drops the ones no longer blank.
@@ -34,14 +44,15 @@ impl BrowserWindow {
             (bookmarks, recent)
         };
         let (pinned, saved): (Vec<_>, Vec<_>) = bookmarks.into_iter().partition(|b| b.pinned);
-        let [r, g, b] = crate::native::rgb(paint().bg);
         let mut pop = Pop::home();
+        // The page reaches up under its title strip; its content starts below.
+        let cover = self.strip_cover();
         for id in blank {
             let (width, height) = self.page_sizes.get(&id).copied().unwrap_or((800., 600.));
             // The page stretches with its tab; it is rebuilt only every 32pt, to flow the tiles and bookmarks again.
             let width = ((width / 32.).floor() * 32.).max(32.);
-            let page = home_page(&id, width, height, &pinned, &saved, &recent, &mut pop);
-            self.engine.set_home(&id, width, [r, g, b, 1.], &page);
+            let page = home_page(&id, width, height, cover, &pinned, &saved, &recent, &mut pop);
+            self.engine.set_home(&id, width, &page);
         }
         self.home_actions = pop.actions;
     }
@@ -75,7 +86,8 @@ impl BrowserWindow {
 }
 
 /// Tab `id`'s new tab page for a page area `width` × `height`.
-fn home_page(id: &str, width: f64, height: f64, pinned: &[Bookmark], saved: &[Bookmark], recent: &[(String, String)], pop: &mut Pop) -> Node {
+#[allow(clippy::too_many_arguments)]
+fn home_page(id: &str, width: f64, height: f64, cover: f64, pinned: &[Bookmark], saved: &[Bookmark], recent: &[(String, String)], pop: &mut Pop) -> Node {
     let open = |pop: &mut Pop, url: &str| {
         let (id, url) = (id.to_string(), url.to_string());
         pop.act(move |this| {
@@ -88,64 +100,79 @@ fn home_page(id: &str, width: f64, height: f64, pinned: &[Bookmark], saved: &[Bo
         let id = id.to_string();
         pop.act(move |this| this.engine.focus_home(&id))
     };
-    let field = Node::Card {
-        tint: Ink::Tertiary,
-        child: Box::new(Node::Item {
-            height: 44.,
-            click: Some(start),
-            drag: None,
-            children: vec![
-                Node::Glyph { name: "magnifyingglass", size: 15., ink: Ink::Secondary },
-                Node::Search { field: HOME_QUERY, value: Initial(String::new()), placeholder: "Search or enter an address".into(), size: 16. },
-            ],
+    // A Liquid Glass capsule, as the toolbar's controls are. Its hover highlight takes the capsule's ends (a bare item's is a rectangle that showed past them).
+    let field = Node::Glass {
+        radius: FIELD_H / 2.,
+        child: Box::new(Node::Round {
+            radius: FIELD_H / 2.,
+            tint: None,
+            child: Box::new(Node::Item {
+                height: FIELD_H,
+                click: Some(start),
+                drag: None,
+                children: vec![
+                    Node::Width(6., Box::new(Node::Spacer)),
+                    Node::Glyph { name: "magnifyingglass", size: 16., ink: Ink::Secondary },
+                    Node::Search { field: HOME_QUERY, value: Initial(String::new()), placeholder: "Search or enter website name".into(), size: 17. },
+                ],
+            }),
         }),
+    };
+    // A tile's right-click menu: open it here or in a new tab, copy its link, then `extra` rows.
+    let menu = |pop: &mut Pop, url: &str, extra: Vec<(&'static str, Extra)>| {
+        let (id, url) = (id.to_string(), url.to_string());
+        pop.act(move |this| {
+            let (here, new, copy) = ((id.clone(), url.clone()), (id.clone(), url.clone()), url.clone());
+            let mut rows = vec![
+                menu_item("Open", true, move |this| {
+                    this.focus_window(&here.0);
+                    this.commit_navigation(&here.1);
+                }),
+                menu_item("Open in New Tab", true, move |this| this.new_tab_in(&new.0, Some(&new.1))),
+                menu_item("Copy Link", true, move |_| browser_engine_macos::set_clipboard_text(&copy)),
+                None,
+            ];
+            rows.extend(extra.iter().map(|(label, run)| {
+                let run = run.clone();
+                menu_item(*label, true, move |this| run(this))
+            }));
+            let (x, y) = this.engine.pointer().unwrap_or_default();
+            this.show_menu(rows, crate::geom::point(x as f32, y as f32));
+        })
     };
     let mut tiles = Vec::new();
     for bookmark in pinned.iter().rev() {
-        let edit = bookmark.clone();
-        let unpin = bookmark.clone();
-        let tools = vec![
-            Node::Tool { symbol: "pencil", tip: "Edit", action: pop.act(move |this| this.open_bookmark_editor(Some(&edit))), on: false },
-            Node::Tool {
-                symbol: "xmark",
-                tip: "Unpin",
-                action: pop.act(move |this| {
+        let (edit, unpin) = (bookmark.clone(), bookmark.clone());
+        let extra: Vec<(&'static str, Extra)> = vec![
+            ("Edit…", Rc::new(move |this: &mut BrowserWindow| this.open_bookmark_editor(Some(&edit)))),
+            (
+                "Remove from Favorites",
+                Rc::new(move |this: &mut BrowserWindow| {
                     let _ = this.model.lock().save_bookmark(Some(&unpin.id), &unpin.url, &unpin.title, false);
+                    this.notify();
                 }),
-                on: false,
-            },
+            ),
         ];
-        tiles.push(tile(open(pop, &bookmark.url), &bookmark.url, &bookmark.title, tools));
+        let menu = menu(pop, &bookmark.url, extra);
+        tiles.push(tile(open(pop, &bookmark.url), Some(menu), &bookmark.url, &bookmark.title));
     }
-    tiles.push(Node::Width(
-        88.,
-        Box::new(Node::Item {
-            height: 74.,
-            click: Some(pop.act(|this| this.open_bookmark_editor(None))),
-            drag: None,
-            children: vec![Node::Column {
-                gap: 6.,
-                pad: (0., 0.),
-                children: vec![
-                    Node::Center(Box::new(Node::Glyph { name: "plus.circle.fill", size: 28., ink: Ink::Tertiary })),
-                    Node::Center(Box::new(text("Add", 11., Weight::Regular, Ink::Secondary))),
-                ],
-            }],
-        }),
-    ));
-    let mut column = vec![field, grid("Pinned", tiles)];
+    let add = pop.act(|this| this.open_bookmark_editor(None));
+    tiles.push(tile_box(add, None, Node::Glyph { name: "plus", size: 22., ink: Ink::Secondary }, text("Add", 11., Weight::Regular, Ink::Secondary)));
+    let mut column = vec![field, Node::Height(8., Box::new(Node::Spacer)), grid("Favorites", tiles)];
     if !recent.is_empty() {
         let tiles = recent
             .iter()
             .map(|(url, name)| {
                 let (pin_url, pin_title) = (url.clone(), name.clone());
-                let pin = pop.act(move |this| {
+                let pin: Extra = Rc::new(move |this: &mut BrowserWindow| {
                     let _ = this.model.lock().save_bookmark(None, &pin_url, &pin_title, true);
+                    this.notify();
                 });
-                tile(open(pop, url), url, name, vec![Node::Tool { symbol: "pin", tip: "Pin", action: pin, on: false }])
+                let menu = menu(pop, url, vec![("Add to Favorites", pin)]);
+                tile(open(pop, url), Some(menu), url, name)
             })
             .collect();
-        column.push(grid("Recent", tiles));
+        column.push(grid("Recently Visited", tiles));
     }
     // Bookmarks as a bar of chips along the top, like a bookmarks bar.
     let mut chips = saved
@@ -154,7 +181,7 @@ fn home_page(id: &str, width: f64, height: f64, pinned: &[Bookmark], saved: &[Bo
         .map(|bookmark| {
             let name = if bookmark.title.is_empty() { site_host(&bookmark.url) } else { bookmark.title.clone() };
             let name = if name.chars().count() > 24 { format!("{}…", name.chars().take(23).collect::<String>()) } else { name };
-            Node::Item { height: 26., click: Some(open(pop, &bookmark.url)), drag: None, children: vec![site_image(&bookmark.url, 14.), text(name, 12., Weight::Regular, Ink::Primary)] }
+            chip(open(pop, &bookmark.url), vec![site_image(&bookmark.url, 14.), text(name, 12., Weight::Regular, Ink::Primary)])
         })
         .collect::<Vec<_>>();
     if saved.len() > BAR_MARKS {
@@ -162,42 +189,44 @@ fn home_page(id: &str, width: f64, height: f64, pinned: &[Bookmark], saved: &[Bo
             this.popover = Some(Popover::Bookmarks);
             this.notify();
         });
-        chips.push(Node::Item { height: 26., click: Some(more), drag: None, children: vec![text(format!("{} more", saved.len() - BAR_MARKS), 12., Weight::Regular, Ink::Secondary)] });
+        chips.push(chip(more, vec![text(format!("{} more", saved.len() - BAR_MARKS), 12., Weight::Regular, Ink::Secondary)]));
     }
-    let content = (width - 48.).clamp(200., 640.);
-    let top = (height * 0.14).round().max(16.);
-    let mut page = Vec::new();
+    let content = (width - 48.).clamp(200., 680.);
+    let top = (height * 0.18).round().max(16.);
+    let mut page = vec![Node::Height(cover, Box::new(Node::Spacer))];
     if !chips.is_empty() {
         page.push(Node::Flow { gap: 6., center: true, children: chips });
     }
     // A `Height`, which a resize sets on the page in place.
     page.push(Node::Height(top, Box::new(Node::Spacer)));
-    page.push(Node::Center(Box::new(Node::Width(content, Box::new(Node::Column { gap: 20., pad: (0., 0.), children: column })))));
+    page.push(Node::Center(Box::new(Node::Width(content, Box::new(Node::Column { gap: 24., pad: (0., 0.), children: column })))));
     Node::Column { gap: 0., pad: (24., 12.), children: page }
 }
 
-/// A site tile: its icon over its name, opening `open` on click, with `tools` in the corner on hover.
-fn tile(open: u32, url: &str, name: &str, tools: Vec<Node>) -> Node {
+/// A site tile: its icon on a card over its name, opening `open` on click and `menu` on a right-click.
+fn tile(open: u32, menu: Option<u32>, url: &str, name: &str) -> Node {
     let name = if name.is_empty() { site_host(url) } else { name.to_string() };
-    Node::Width(
-        88.,
-        Box::new(Node::Item {
-            height: 74.,
-            click: Some(open),
-            drag: None,
-            children: vec![Node::Overlay {
-                child: Box::new(Node::Column {
-                    gap: 6.,
-                    pad: (0., 0.),
-                    children: vec![Node::Center(Box::new(site_image(url, 32.))), Node::Center(Box::new(title(name, 11., Weight::Regular, Ink::Primary)))],
-                }),
-                corner: Box::new(Node::Hover(true, Box::new(Node::Width(22., Box::new(Node::Column { gap: 0., pad: (0., 0.), children: tools }))))),
-            }],
-        }),
-    )
+    tile_box(open, menu, site_image(url, 36.), title(name, 11., Weight::Regular, Ink::Primary))
 }
 
-/// A muted label over a wrapping grid of tiles.
+/// `icon` centred on a rounded card over `label`, as Safari's Favorites are. The card is the button, so its hover
+/// highlight takes the card's corners.
+fn tile_box(open: u32, menu: Option<u32>, icon: Node, label: Node) -> Node {
+    let card = Node::Round { radius: 16., tint: Some(Ink::Tertiary), child: Box::new(Node::Item { height: TILE_CARD, click: Some(open), drag: None, children: vec![Node::Center(Box::new(icon))] }) };
+    let tile = Node::Column { gap: 7., pad: (0., 0.), children: vec![Node::Center(Box::new(Node::Width(TILE_CARD, Box::new(card)))), Node::Center(Box::new(label))] };
+    let tile = match menu {
+        Some(action) => Node::Menu { action, child: Box::new(tile) },
+        None => tile,
+    };
+    Node::Width(TILE_W, Box::new(tile))
+}
+
+/// A bookmarks-bar capsule.
+fn chip(open: u32, children: Vec<Node>) -> Node {
+    Node::Round { radius: 13., tint: None, child: Box::new(Node::Item { height: 26., click: Some(open), drag: None, children }) }
+}
+
+/// A section: its title over a wrapping grid of tiles.
 fn grid(label: &str, tiles: Vec<Node>) -> Node {
-    Node::Column { gap: 6., pad: (0., 0.), children: vec![crate::native::section(label), Node::Flow { gap: 8., center: false, children: tiles }] }
+    Node::Column { gap: 10., pad: (0., 0.), children: vec![text(label, 15., Weight::Semibold, Ink::Primary), Node::Flow { gap: 6., center: false, children: tiles }] }
 }

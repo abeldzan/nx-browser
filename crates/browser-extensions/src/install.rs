@@ -52,6 +52,55 @@ pub fn crx_zip(bytes: &[u8]) -> anyhow::Result<&[u8]> {
     bytes.get(start..).filter(|zip| zip.starts_with(b"PK")).context("CRX has no zip payload")
 }
 
+/// The extension id a CRX3 package was signed for, as Chrome derives it; None for CRX2 and plain zips.
+pub fn crx_id(bytes: &[u8]) -> Option<String> {
+    if !bytes.starts_with(b"Cr24") || bytes.get(4..8)? != 3u32.to_le_bytes() {
+        return None;
+    }
+    let size = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+    let header = bytes.get(12..12usize.checked_add(size)?)?;
+    // CrxFileHeader.signed_header_data (10000) is a SignedData whose crx_id (1) is the id's 16 bytes.
+    let id = proto_field(proto_field(header, 10000)?, 1)?;
+    (id.len() == 16).then(|| id.iter().flat_map(|byte| [byte >> 4, byte & 0xf]).map(|nibble| (b'a' + nibble) as char).collect())
+}
+
+/// The first length-delimited field numbered `wanted` in a protobuf message.
+fn proto_field(message: &[u8], wanted: u64) -> Option<&[u8]> {
+    let varint = |at: &mut usize| -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = *message.get(*at)?;
+            *at += 1;
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    };
+    let mut at = 0;
+    while at < message.len() {
+        let key = varint(&mut at)?;
+        match key & 7 {
+            0 => {
+                varint(&mut at)?;
+            }
+            1 => at += 8,
+            2 => {
+                let len = usize::try_from(varint(&mut at)?).ok()?;
+                let field = message.get(at..at.checked_add(len)?)?;
+                at += len;
+                if key >> 3 == wanted {
+                    return Some(field);
+                }
+            }
+            5 => at += 4,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Unpacks a CRX (or zip) into `dest`, replacing what was there.
 pub fn unpack_crx(bytes: &[u8], dest: &Path) -> anyhow::Result<()> {
     let zip = crx_zip(bytes)?;
@@ -125,6 +174,24 @@ mod tests {
         crx2.extend(zip);
         assert_eq!(crx_zip(&crx2).unwrap(), zip);
         assert!(crx_zip(b"Cr24\x03\x00\x00\x00").is_err());
+    }
+
+    #[test]
+    fn crx3_ids_come_from_the_signed_header() {
+        let mut signed = vec![0x0a, 16];
+        signed.extend(0u8..16);
+        let mut header = vec![0x12, 2, 0xaa, 0xbb, 0x82, 0xf1, 0x04, signed.len() as u8];
+        header.extend(&signed);
+        let mut crx = b"Cr24".to_vec();
+        crx.extend(3u32.to_le_bytes());
+        crx.extend((header.len() as u32).to_le_bytes());
+        crx.extend(&header);
+        crx.extend(b"PK\x03\x04");
+        let id = crx_id(&crx).unwrap();
+        assert_eq!(id, "aaabacadaeafagahaiajakalamanaoap");
+        assert!(store_id(&id).is_some());
+        assert_eq!(crx_id(b"PK\x03\x04"), None);
+        assert_eq!(crx_id(&crx[..20]), None, "a truncated header has no id");
     }
 
     #[test]

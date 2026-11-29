@@ -334,7 +334,8 @@ impl BrowserWindow {
             Run::Space(id) => self.with_model(|model| { let _ = model.switch_session(&id); }),
             Run::Profile(id) => self.with_model(|model| { let _ = model.switch_profile(&id); }),
             Run::Extension(id) => {
-                let at = self.stage_bounds.map_or(0., |bounds| bounds.center().x);
+                // Under the stage's top, at its centre.
+                let at = self.stage_bounds.map_or_else(Default::default, |bounds| crate::geom::point(bounds.center().x, bounds.origin.y + 13.));
                 self.open_extension(&id, at);
                 keep_focus = true;
             }

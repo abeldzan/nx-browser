@@ -7,7 +7,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::Sender;
@@ -16,13 +17,13 @@ use block2::{DynBlock, RcBlock};
 use browser_engine::EngineEvent;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
-use objc2_app_kit::{NSApplication, NSEvent, NSImage, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSViewController};
-use objc2_foundation::{NSArray, NSDate, NSError, NSLocale, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSet, NSSize, NSString, NSURL, NSURLRequest, NSUserDefaults, NSNotification, NSNotificationCenter};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSGraphicsContext, NSImage, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSViewController};
+use objc2_foundation::{NSArray, NSData, NSDate, NSDictionary, NSError, NSJSONReadingOptions, NSJSONSerialization, NSJSONWritingOptions, NSLocalizedDescriptionKey, NSLocale, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSet, NSSize, NSString, NSURL, NSURLRequest, NSUserDefaults, NSNotification, NSNotificationCenter};
 use objc2_web_kit::{
     WKWebExtension, WKWebExtensionAction, WKWebExtensionContext, WKWebExtensionContextPermissionStatus,
     WKWebExtensionController, WKWebExtensionControllerConfiguration, WKWebExtensionControllerDelegate,
-    WKWebExtensionMatchPattern, WKWebExtensionPermission, WKWebExtensionTab, WKWebExtensionTabChangedProperties,
+    WKWebExtensionMatchPattern, WKWebExtensionMessagePort, WKWebExtensionPermission, WKWebExtensionTab, WKWebExtensionTabChangedProperties,
     WKWebExtensionTabConfiguration, WKWebExtensionWindow, WKWebExtensionWindowConfiguration, WKWebExtensionWindowState,
     WKWebExtensionWindowType, WKWebExtensionContextErrorsDidUpdateNotification, WKNavigationAction, WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataRecord, WKWindowFeatures,
     WKWebExtensionDataRecord, WKWebExtensionDataTypeLocal, WKWebExtensionDataTypeSession, WKWebExtensionDataTypeSynchronized,
@@ -32,6 +33,7 @@ pub const SCHEME: &str = "webkit-extension://";
 
 type TabReply = RcBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionTab>, *mut NSError)>;
 type WindowReply = RcBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionWindow>, *mut NSError)>;
+type NativeReply = RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>;
 
 /// The extension call a page the UI opens for it answers: `tabs.create`, `windows.create`, or
 /// nothing (a window's later pages).
@@ -88,6 +90,8 @@ struct State {
     popup_ui: Option<Retained<NxPopupUI>>,
     /// The popup shown on the last click before WebKit asked for it; see `presentPopupForAction`.
     early_popup: Option<Retained<WKWebExtensionAction>>,
+    /// Action icons written out for the UI, by extension, profile and tab; cleared when the action changes.
+    icons: HashMap<(String, String, Option<String>), Option<PathBuf>>,
     /// Prints each new extension error to stderr; the extensions panel only shows the first, truncated.
     _errors_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
@@ -112,6 +116,7 @@ impl Extensions {
             anchor: [0.0; 4],
             popup_ui: None,
             early_popup: None,
+            icons: HashMap::new(),
             _errors_observer: observe_errors(),
         }));
         CURRENT.with(|current| *current.borrow_mut() = Rc::downgrade(&shared));
@@ -213,6 +218,7 @@ impl Extensions {
             state.wanted.remove(id);
             state.parsed.remove(id);
             state.keep_alive.remove(id);
+            state.icons.retain(|(icon_id, ..), _| icon_id != id);
             state
                 .profiles
                 .values_mut()
@@ -325,6 +331,37 @@ impl Extensions {
         unsafe { context.actionForTab(tab.as_deref().map(ProtocolObject::from_ref)) }
             .map(|action| unsafe { action.badgeText() }.to_string())
             .unwrap_or_default()
+    }
+
+    /// The action's icon as WebKit has it now (`action.setIcon`, else the manifest's), as a PNG file the UI can show.
+    pub fn action_icon(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> Option<PathBuf> {
+        let key = (id.to_string(), store_id.to_string(), tab_id.map(str::to_string));
+        if let Some(path) = self.0.borrow().icons.get(&key) {
+            return path.clone();
+        }
+        let context = self.context(id, store_id)?;
+        let tab = tab_id.and_then(|tab_id| self.tab(tab_id));
+        let image = unsafe { context.actionForTab(tab.as_deref().map(ProtocolObject::from_ref)) }.and_then(|action| unsafe { action.iconForSize(NSSize::new(32., 32.)) });
+        let path = image.and_then(|image| icon_file(&image));
+        self.0.borrow_mut().icons.insert(key, path.clone());
+        path
+    }
+
+    /// False while the extension has turned its button off (`action.disable`).
+    pub fn action_enabled(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> bool {
+        let Some(context) = self.context(id, store_id) else {
+            return true;
+        };
+        let tab = tab_id.and_then(|tab_id| self.tab(tab_id));
+        unsafe { context.actionForTab(tab.as_deref().map(ProtocolObject::from_ref)) }.is_none_or(|action| unsafe { action.isEnabled() })
+    }
+
+    /// The page an extension running in this profile puts in place of the new tab page (`chrome_url_overrides.newtab`).
+    pub fn new_tab_override(&self, store_id: &str) -> Option<String> {
+        let mut contexts = self.0.borrow().profiles.get(store_id)?.contexts.iter().map(|(id, context)| (id.clone(), context.clone())).collect::<Vec<_>>();
+        // shortcut: the first by id wins where Chrome takes the latest installed; track install order if two collide.
+        contexts.sort_by(|a, b| a.0.cmp(&b.0));
+        contexts.iter().find_map(|(_, context)| url_string(unsafe { context.overrideNewTabPageURL() }))
     }
 
     pub fn answer_prompt(&self, prompt: u64, allow: bool) {
@@ -698,13 +735,16 @@ fn present_popup(shared: &Rc<RefCell<State>>, action: &WKWebExtensionAction, con
     popover.setDelegate(Some(ProtocolObject::from_ref(&*ui)));
     let [x, y, w, h] = shared.borrow().anchor;
     shared.borrow_mut().popup_ui = Some(ui);
-    // Under its button, or over it when the button sits low in the window, as in the dock.
+    // Beside its button in the rail along the window's left edge; else under it, or over it when it sits low.
+    // shortcut: 64pt stands in for the UI's 50pt RAIL_W, which this crate can't see; pass the edge if the rail widens.
+    let beside = x + w < 64.;
     let above = y > content.bounds().size.height / 2.;
     let (rect, edge) = if content.isFlipped() {
         (NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), if above { NSRectEdge::MinY } else { NSRectEdge::MaxY })
     } else {
         (NSRect::new(NSPoint::new(x, content.bounds().size.height - y - h), NSSize::new(w, h)), if above { NSRectEdge::MaxY } else { NSRectEdge::MinY })
     };
+    let edge = if beside { NSRectEdge::MaxX } else { edge };
     popover.showRelativeToRect_ofView_preferredEdge(rect, &content, edge);
     true
 }
@@ -1278,7 +1318,11 @@ define_class!(
 
         #[unsafe(method(webExtensionController:didUpdateAction:forExtensionContext:))]
         unsafe fn did_update_action(&self, _controller: &WKWebExtensionController, _action: &WKWebExtensionAction, context: &WKWebExtensionContext) {
-            send(&self.ivars().shared, EngineEvent::ExtensionChanged { id: context_id(context) });
+            let id = context_id(context);
+            if let Some(shared) = self.ivars().shared.upgrade() {
+                shared.borrow_mut().icons.retain(|(icon_id, ..), _| *icon_id != id);
+            }
+            send(&self.ivars().shared, EngineEvent::ExtensionChanged { id });
         }
 
         #[unsafe(method(webExtensionController:presentPopupForAction:forExtensionContext:completionHandler:))]
@@ -1302,8 +1346,238 @@ define_class!(
                 fail(reply);
             }
         }
+
+        // `runtime.sendNativeMessage`: to the polyfill's bridge into the app, or to a Chrome native messaging host.
+        #[unsafe(method(webExtensionController:sendMessage:toApplicationWithIdentifier:forExtensionContext:replyHandler:))]
+        unsafe fn send_native_message(
+            &self,
+            _controller: &WKWebExtensionController,
+            message: &AnyObject,
+            application: Option<&NSString>,
+            context: &WKWebExtensionContext,
+            reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>,
+        ) {
+            let (id, application) = (context_id(context), application.map(|name| name.to_string()).unwrap_or_default());
+            let Some(json) = to_json(message) else {
+                return reply_error(reply, "Message is not JSON-serializable.");
+            };
+            if application == APP_BRIDGE {
+                return app_message(&self.ivars().shared, &self.ivars().store, &id, &json, reply);
+            }
+            let host = match browser_extensions::find_host(&application, &id) {
+                Ok(host) => host,
+                Err(error) => return reply_error(reply, &error.to_string()),
+            };
+            let key = NEXT_NATIVE.with(|next| next.replace(next.get() + 1));
+            NATIVE_REPLIES.with_borrow_mut(|replies| replies.insert(key, reply.copy()));
+            std::thread::spawn(move || {
+                let result = browser_extensions::native_request(&host, &id, &json).map_err(|error| format!("{error:#}"));
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    let Some(reply) = NATIVE_REPLIES.with_borrow_mut(|replies| replies.remove(&key)) else {
+                        return;
+                    };
+                    match result.map(|bytes| from_json(&bytes)) {
+                        Ok(Some(answer)) => reply.call((Retained::as_ptr(&answer) as *mut _, std::ptr::null_mut())),
+                        Ok(None) => reply_error(&reply, "Error when communicating with the native messaging host."),
+                        Err(error) => reply_error(&reply, &error),
+                    }
+                });
+            });
+        }
+
+        // `runtime.connectNative`: a long-lived Chrome native messaging host.
+        #[unsafe(method(webExtensionController:connectUsingMessagePort:forExtensionContext:completionHandler:))]
+        unsafe fn connect_native(
+            &self,
+            _controller: &WKWebExtensionController,
+            port: &WKWebExtensionMessagePort,
+            context: &WKWebExtensionContext,
+            completion: &DynBlock<dyn Fn(*mut NSError)>,
+        ) {
+            let application = unsafe { port.applicationIdentifier() }.map(|name| name.to_string()).unwrap_or_default();
+            match open_native_port(port, &application, &context_id(context)) {
+                Ok(()) => done(completion),
+                Err(error) => completion.call((Retained::as_ptr(&ns_error(&error.to_string())) as *mut _,)),
+            }
+        }
     }
 );
+
+/// What the polyfill names as the application for its requests to the app.
+const APP_BRIDGE: &str = "nxbrowser";
+
+/// The polyfill's requests to the app. `{ download: { url, filename } }` is `chrome.downloads.download`, fetched with the
+/// profile's cookies and saved where the browser's own downloads go; the reply carries its id.
+fn app_message(shared: &Weak<RefCell<State>>, store: &str, id: &str, json: &[u8], reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+    let request = serde_json::from_slice::<serde_json::Value>(json).unwrap_or_default();
+    let download = &request["download"];
+    // Web and data URLs and the extension's own files; never local files or other extensions'.
+    let own = format!("{SCHEME}{id}/");
+    let url = download["url"].as_str().filter(|url| {
+        let lower = url.to_ascii_lowercase();
+        ["http://", "https://", "data:"].iter().any(|scheme| lower.starts_with(scheme)) || url.starts_with(&own)
+    });
+    let Some(url) = url.and_then(|url| NSURL::URLWithString(&NSString::from_str(url))) else {
+        return reply_error(reply, "Invalid URL.");
+    };
+    let Some(shared) = shared.upgrade() else {
+        return reply_error(reply, "NxBrowser is closing.");
+    };
+    // The hidden keep-alive page is in the profile's data store, so the download carries its cookies.
+    let (view, events) = {
+        let state = shared.borrow();
+        (state.profiles.get(store).and_then(|profile| profile.keepalive.get(id).cloned()), state.events.clone())
+    };
+    let Some(view) = view else {
+        return reply_error(reply, "Downloads are not available to this extension yet.");
+    };
+    let filename = download["filename"].as_str().filter(|name| !name.is_empty()).map(str::to_string);
+    let reply = reply.copy();
+    crate::webkit::download_for_extension(&view, &url, filename, events, move |download| {
+        if let Some(answer) = from_json(format!(r#"{{"id":{download}}}"#).as_bytes()) {
+            reply.call((Retained::as_ptr(&answer) as *mut _, std::ptr::null_mut()));
+        }
+    });
+}
+
+/// A host process behind a `connectNative` port; messages for it go to its writer thread.
+struct NativePort {
+    port: Retained<WKWebExtensionMessagePort>,
+    to_host: std::sync::mpsc::Sender<Vec<u8>>,
+    child: Child,
+}
+
+thread_local! {
+    static NEXT_NATIVE: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static NATIVE_PORTS: RefCell<HashMap<u64, NativePort>> = RefCell::new(HashMap::new());
+    /// `sendNativeMessage` replies waiting on a host's answer.
+    static NATIVE_REPLIES: RefCell<HashMap<u64, NativeReply>> = RefCell::new(HashMap::new());
+}
+
+/// Starts the host and wires it to `port`: a thread writes what the extension sends, another reads what the host answers.
+fn open_native_port(port: &WKWebExtensionMessagePort, application: &str, id: &str) -> anyhow::Result<()> {
+    let host = browser_extensions::find_host(application, id)?;
+    let mut child = browser_extensions::spawn_host(&host, id)?;
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("Failed to start native messaging host.");
+    };
+    let key = NEXT_NATIVE.with(|next| next.replace(next.get() + 1));
+    let (to_host, outbox) = std::sync::mpsc::channel::<Vec<u8>>();
+    // A host that stops reading would block its pipe, so writes never happen on the main thread.
+    std::thread::spawn(move || {
+        for message in outbox {
+            if browser_extensions::write_message(&mut stdin, &message).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok(Some(message)) = browser_extensions::read_message(&mut stdout) {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let port = NATIVE_PORTS.with_borrow(|ports| ports.get(&key).map(|entry| entry.port.clone()));
+                if let (Some(port), Some(message)) = (port, from_json(&message)) {
+                    unsafe { port.sendMessage_completionHandler(Some(&message), None) };
+                }
+            });
+        }
+        dispatch2::DispatchQueue::main().exec_async(move || close_native_port(key, Some("Native host has exited.")));
+    });
+    let on_message = RcBlock::new(move |message: *mut AnyObject, _error: *mut NSError| {
+        let Some(json) = unsafe { message.as_ref() }.and_then(to_json) else {
+            return;
+        };
+        NATIVE_PORTS.with_borrow(|ports| {
+            if let Some(entry) = ports.get(&key) {
+                let _ = entry.to_host.send(json);
+            }
+        });
+    });
+    let on_disconnect = RcBlock::new(move |_error: *mut NSError| close_native_port(key, None));
+    unsafe {
+        port.setMessageHandler(Some(&on_message));
+        port.setDisconnectHandler(Some(&on_disconnect));
+    }
+    NATIVE_PORTS.with_borrow_mut(|ports| ports.insert(key, NativePort { port: port.retain(), to_host, child }));
+    Ok(())
+}
+
+/// Ends a native port from either side: the host stops, and the extension hears why unless it hung up itself.
+fn close_native_port(key: u64, error: Option<&str>) {
+    let Some(mut entry) = NATIVE_PORTS.with_borrow_mut(|ports| ports.remove(&key)) else {
+        return;
+    };
+    let _ = entry.child.kill();
+    let _ = entry.child.wait();
+    if let Some(error) = error {
+        unsafe { entry.port.disconnectWithError(Some(&ns_error(error))) };
+    }
+}
+
+/// JSON for a message WebKit hands over. Wrapped in an array first: Foundation raises, rather than fails, on a bare
+/// string or number, and an Objective-C exception would abort the app.
+fn to_json(value: &AnyObject) -> Option<Vec<u8>> {
+    let list = NSArray::from_slice(&[value]);
+    if !unsafe { NSJSONSerialization::isValidJSONObject(&list) } {
+        return None;
+    }
+    let data = unsafe { NSJSONSerialization::dataWithJSONObject_options_error(&list, NSJSONWritingOptions::empty()) }.ok()?;
+    let bytes = data.to_vec();
+    Some(bytes.get(1..bytes.len().checked_sub(1)?)?.to_vec())
+}
+
+fn from_json(json: &[u8]) -> Option<Retained<AnyObject>> {
+    let wrapped = [b"[", json, b"]"].concat();
+    let value = NSJSONSerialization::JSONObjectWithData_options_error(&NSData::with_bytes(&wrapped), NSJSONReadingOptions::empty()).ok()?;
+    value.downcast::<NSArray>().ok()?.firstObject()
+}
+
+fn ns_error(message: &str) -> Retained<NSError> {
+    let text = NSString::from_str(message);
+    let info = NSDictionary::<NSString, AnyObject>::from_slices(&[unsafe { NSLocalizedDescriptionKey }], &[text.as_ref()]);
+    unsafe { NSError::errorWithDomain_code_userInfo(&NSString::from_str("NxBrowser"), 1, Some(&info)) }
+}
+
+fn reply_error(reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>, message: &str) {
+    reply.call((std::ptr::null_mut(), Retained::as_ptr(&ns_error(message)) as *mut _));
+}
+
+/// `image` drawn at 32pt on a 2x bitmap, written as a PNG named by its contents, so a changed icon gets a new path.
+fn icon_file(image: &NSImage) -> Option<PathBuf> {
+    let size = NSSize::new(32., 32.);
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            64,
+            64,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    rep.setSize(size);
+    let graphics = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&graphics));
+    image.drawInRect(NSRect::new(NSPoint::new(0., 0.), size));
+    NSGraphicsContext::restoreGraphicsState_class();
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?.to_vec();
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&png, &mut hash);
+    let dir = std::env::temp_dir().join("nx-action-icons");
+    let path = dir.join(format!("{:016x}.png", std::hash::Hasher::finish(&hash)));
+    if !path.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, png).ok()?;
+    }
+    Some(path)
+}
 
 impl NxExtDelegate {
     fn new(mtm: MainThreadMarker, ivars: Ivars) -> Retained<Self> {

@@ -1,9 +1,11 @@
 mod install;
 mod manifest;
+mod native;
 mod polyfill;
 
-pub use install::{crx_zip, install_from_store, local_id, store_id, unpack_crx};
+pub use install::{crx_id, crx_zip, install_from_store, local_id, store_id, unpack_crx};
 pub use manifest::{read_manifest, Manifest};
+pub use native::{find_host, native_request, read_message, spawn_host, write_message};
 pub use polyfill::{patch_missing_apis, patch_unpacked_copy};
 
 /// Folders directly under `dirs` (or `dirs` themselves) that hold a `manifest.json`.

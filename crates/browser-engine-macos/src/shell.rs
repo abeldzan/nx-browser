@@ -382,12 +382,21 @@ impl ShellWindow {
 
 /// Asks for a folder (`folders`) or a file in a sheet on window `window_no`; `done` gets the pick, or None.
 pub fn choose_path(window_no: isize, folders: bool, done: impl FnOnce(Option<PathBuf>) + 'static) {
+    choose(window_no, folders, !folders, done);
+}
+
+/// `choose_path` taking either a folder or a file.
+pub fn choose_folder_or_file(window_no: isize, done: impl FnOnce(Option<PathBuf>) + 'static) {
+    choose(window_no, true, true, done);
+}
+
+fn choose(window_no: isize, folders: bool, files: bool, done: impl FnOnce(Option<PathBuf>) + 'static) {
     let Some(mtm) = MainThreadMarker::new() else {
         return done(None);
     };
     let panel = NSOpenPanel::openPanel(mtm);
     panel.setCanChooseDirectories(folders);
-    panel.setCanChooseFiles(!folders);
+    panel.setCanChooseFiles(files);
     panel.setAllowsMultipleSelection(false);
     let picked = panel.clone();
     let done = Cell::new(Some(done));

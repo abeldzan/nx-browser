@@ -9,7 +9,7 @@ pub(crate) const EXT_FIELD: u32 = 0;
 const STORE_URL: &str = "https://chromewebstore.google.com/category/extensions";
 
 impl BrowserWindow {
-    /// Extension manager, a sheet opened from the dock's puzzle button.
+    /// Extension manager, a sheet opened from the rail's puzzle button.
     pub(crate) fn extensions_sheet(&self, pop: &mut Pop) -> Node {
         let extensions = self.model.lock().extensions.clone();
         let on = extensions.iter().filter(|extension| extension.enabled).count();
@@ -95,7 +95,7 @@ impl BrowserWindow {
                     Node::Glyph { name: "puzzlepiece.extension", size: 26., ink: Ink::Secondary },
                     Node::Text { text: "No extensions yet".into(), size: 13., weight: Weight::Medium, ink: Ink::Primary, wrap: Wrap::Center, shrink: false },
                     Node::Text {
-                        text: "Add one from the Chrome Web Store, or load an unpacked folder.".into(),
+                        text: "Add one from the Chrome Web Store, or load a .crx file or unpacked folder from disk.".into(),
                         size: 12.,
                         weight: Weight::Regular,
                         ink: Ink::Secondary,
@@ -140,7 +140,7 @@ impl BrowserWindow {
                     gap: 16.,
                     children: vec![
                         Node::Link { title: "Browse the store".into(), action: browse },
-                        Node::Link { title: "Load unpacked…".into(), action: unpacked },
+                        Node::Link { title: "Load from disk…".into(), action: unpacked },
                         Node::Link { title: "Reload all".into(), action: reload },
                         Node::Spacer,
                         button("Done", done, Style::Plain, Key::Escape),
@@ -161,6 +161,7 @@ impl BrowserWindow {
         let source = match extension.source.as_str() {
             "store" => "Chrome Web Store",
             "unpacked" => "Unpacked",
+            "file" => "Installed from file",
             _ => "Example",
         };
         // The manifest is current; the stored name can predate an update.
@@ -228,7 +229,7 @@ impl BrowserWindow {
             click: enabled.then(|| {
                 pop.act(move |this| {
                     this.popover = None;
-                    let at = this.popover_anchors.get(&Popover::Extensions).map_or(0., |bounds| bounds.center().x);
+                    let at = this.popover_anchors.get(&Popover::Extensions).map_or_else(Default::default, |bounds| bounds.center());
                     this.open_extension(&open, at);
                 })
             }),

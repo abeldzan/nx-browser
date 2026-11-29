@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 /// How long one Touch ID / password check keeps reveal, copy and export open.
 const UNLOCK_FOR: Duration = Duration::from_secs(5 * 60);
+/// Rows the manager draws: Settings rebuilds every view on each change, so hundreds of logins made it crawl.
+const LIST_LIMIT: usize = 50;
 
 /// A sign-in the page just submitted, waiting on Save / Update.
 #[derive(Clone)]
@@ -266,8 +268,11 @@ impl BrowserWindow {
         if !logins.is_empty() && shown.is_empty() {
             page.push(para("No matches", 13., Ink::Secondary));
         }
+        if shown.len() > LIST_LIMIT {
+            page.push(para(format!("Showing {LIST_LIMIT} of {}. Search to find the rest.", shown.len()), 11., Ink::Secondary));
+        }
         let mut rows = Vec::new();
-        for login in &shown {
+        for login in shown.iter().take(LIST_LIMIT) {
             let revealed = unlocked.then(|| self.passwords.revealed.get(&login.id)).flatten();
             let (is_weak, is_reused) = self.passwords.health.get(&login.id).copied().unwrap_or_default();
             let (reveal, copy, edit) = (login.id.clone(), login.id.clone(), login.id.clone());

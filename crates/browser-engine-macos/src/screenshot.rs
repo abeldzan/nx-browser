@@ -131,7 +131,9 @@ fn step(shot: Rc<Shot>, y: f64) {
         // shortcut: pinch magnification isn't applied, only page zoom; add `magnification()` if pinch-zoomed shots come out offset.
         let zoom = unsafe { shot.view.pageZoom() };
         let config = unsafe { WKSnapshotConfiguration::new(mtm) };
-        let rect = CGRect::new(CGPoint::new((left - scroll_x) * zoom, (top - scroll_y) * zoom), CGSize::new(width * zoom, (bottom - top) * zoom));
+        // The page's viewport starts below the title strip it scrolls under; the snapshot rect is in the whole view.
+        let under = unsafe { shot.view.obscuredContentInsets() }.top;
+        let rect = CGRect::new(CGPoint::new((left - scroll_x) * zoom, (top - scroll_y) * zoom + under), CGSize::new(width * zoom, (bottom - top) * zoom));
         unsafe { config.setRect(rect) };
         let next = shot.clone();
         let done = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {

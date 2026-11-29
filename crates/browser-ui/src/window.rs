@@ -11,7 +11,7 @@ use browser_core::{
 };
 use browser_engine::{DialogKind, Dir, EngineEvent, EngineSettings, Hole, LogicalRect, Notch, ScreenshotArea, Shortcut, WebEngine};
 use browser_engine_macos::{Extensions, LiveTab, MacEngine, EXTENSION_SCHEME};
-use browser_extensions::{discover, install_from_store, local_id, patch_missing_apis, patch_unpacked_copy, read_manifest, store_id, Manifest};
+use browser_extensions::{crx_id, discover, install_from_store, local_id, unpack_crx, patch_missing_apis, patch_unpacked_copy, read_manifest, store_id, Manifest};
 use crate::geom::{point, size, Bounds, Point, Size};
 use browser_engine_macos::ShellWindow;
 use crate::settings::logical;
@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 #[path = "frames.rs"]
 mod frames;
+#[path = "shelf.rs"]
+mod shelf;
 use frames::{DragItem, NativeInput};
 
 pub struct BrowserWindow {
@@ -108,12 +110,6 @@ pub struct BrowserWindow {
     spaces_w: f64,
     /// Where a dragged space chip is.
     space_drag_at: Option<Point>,
-    /// How wide the native title bar tools are, kept clear in the title bar.
-    pub(crate) toolbar_w: f64,
-    /// The main window's dock at the stage's foot: a line at rest, sliding up into the spaces and tools on hover.
-    dock: Tween,
-    /// Pointer over the dock or its resting line.
-    dock_hovered: bool,
     /// Each blank tab's page area (width, height) when last placed, for laying out its new tab page.
     pub(crate) page_sizes: HashMap<String, (f64, f64)>,
     /// The find bar's handlers, from `native::FIND_BASE` up.
@@ -169,7 +165,7 @@ pub struct BrowserWindow {
     order: Vec<String>,
     pub(crate) status: String,
     /// Space whose chip is showing the rename field.
-    space_rename: Option<String>,
+    pub(crate) space_rename: Option<String>,
     /// Camera/microphone request the page is waiting on: (request, origin, kind).
     permission: Option<(u64, String, String)>,
     /// Page dialogs waiting on the user, oldest first; only the first one shows.
@@ -192,7 +188,7 @@ pub struct BrowserWindow {
     /// A window carried up to the spaces bar shrinks under the pointer (open = small).
     lift: Tween,
     /// Space chips laid out this frame, so a carried window can be dropped on one.
-    space_chips: Vec<(String, Bounds)>,
+    pub(crate) space_chips: Vec<(String, Bounds)>,
     /// Rail profiles laid out this frame, so a carried window can be dropped on one.
     pub(crate) rail_badges: Vec<(String, Bounds)>,
     /// A dropped carried window growing back into place: (tab id, rect it was dropped at, started).
@@ -226,6 +222,17 @@ pub struct BrowserWindow {
     finished_url: HashMap<String, String>,
     /// New windows growing in.
     opened: HashMap<String, Instant>,
+    /// Windows flying into the minimized shelf, or back out of it.
+    pub(crate) shelving: HashMap<String, Shelving>,
+    /// Where each minimized window's chip sits on the shelf (window coordinates), kept while one flies.
+    pub(crate) shelf_rects: HashMap<String, LogicalRect>,
+    /// The shelf's window list, popped up above it while the pointer is on either.
+    shelf_pop: Tween,
+    shelf_hovered: bool,
+    /// While the shelf is dragged along the stage's foot: its centre and where the pointer took it, in window coordinates.
+    shelf_drag: Option<(f64, f64)>,
+    /// Since when the shelf has been shrinking away, its last window brought back.
+    shelf_gone: Option<Instant>,
     /// Address bar matches (url or search query, title, is a search) and the one picked with the arrow keys.
     pub(crate) suggestions: Vec<(String, String, bool)>,
     pub(crate) suggestion: Option<usize>,
@@ -272,6 +279,13 @@ impl Tween {
     fn running(&self) -> bool {
         self.at.elapsed() < self.dur
     }
+}
+
+/// A window flying into the minimized shelf (`into`) or back out of it; the engine animates it once (`started`).
+pub(crate) struct Shelving {
+    into: bool,
+    since: Instant,
+    started: bool,
 }
 
 /// A drag over reorderable rows: tab rows keyed by window, or the profile rail.
@@ -364,9 +378,6 @@ impl BrowserWindow {
             space_caret: false,
             spaces_w: 0.,
             space_drag_at: None,
-            toolbar_w: 0.,
-            dock: Tween::new(false),
-            dock_hovered: false,
             page_sizes: HashMap::new(),
             find_actions: Vec::new(),
             popover_texts: HashMap::new(),
@@ -440,6 +451,12 @@ impl BrowserWindow {
             http_fallback: HashMap::new(),
             finished_url: HashMap::new(),
             opened: HashMap::new(),
+            shelving: HashMap::new(),
+            shelf_rects: HashMap::new(),
+            shelf_pop: Tween::new(false),
+            shelf_hovered: false,
+            shelf_drag: None,
+            shelf_gone: None,
             suggestions: Vec::new(),
             suggestion: None,
             suggest_seq: 0,
@@ -879,7 +896,10 @@ impl BrowserWindow {
         match shortcut {
             Shortcut::NewTab => match self.active_tab_id() {
                 Some(id) => self.new_tab_in(&id, None),
-                None => self.with_model(|model| { let _ = model.create_tab(&model.settings.new_tab_url()); }),
+                None => {
+                    let url = self.new_tab_url();
+                    self.with_model(|model| { let _ = model.create_tab(&url); });
+                }
             },
             Shortcut::CloseTab => {
                 if let Some(id) = self.active_tab_id() {
@@ -1116,7 +1136,8 @@ impl BrowserWindow {
             self.engine.extensions().unload(id);
             return;
         };
-        if source == "store" {
+        // Packages we unpacked ourselves are patched where they are; picked folders run from a patched copy.
+        if source == "store" || source == "file" {
             if let Err(error) = patch_missing_apis(&path) {
                 eprintln!("could not add API polyfill to {id}: {error}");
             }
@@ -1177,12 +1198,15 @@ impl BrowserWindow {
         });
     }
 
+    /// An unpacked folder, or a `.crx`/`.zip` package installed like a store download.
     pub(crate) fn load_unpacked(&mut self) {
         let no = self.shell.number();
-        browser_engine_macos::choose_path(no, true, move |path| {
+        browser_engine_macos::choose_folder_or_file(no, move |path| {
             let Some(path) = path else { return };
             crate::update(no, |this| {
-                if path.join("manifest.json").is_file() {
+                if path.is_file() {
+                    this.install_package(&path);
+                } else if path.join("manifest.json").is_file() {
                     this.add_extension(&local_id(&path), &path, "unpacked");
                 } else {
                     this.status = "That folder has no manifest.json".into();
@@ -1192,6 +1216,21 @@ impl BrowserWindow {
         });
     }
 
+    /// Unpacked into our folder under the id its CRX3 header was signed for, so it is the extension Chrome would run.
+    fn install_package(&mut self, path: &std::path::Path) {
+        // shortcut: unpacks on the main thread; local packages are small, move to `installs_tx` if one stalls.
+        let installed = std::fs::read(path).map_err(anyhow::Error::from).and_then(|bytes| {
+            let id = crx_id(&bytes).unwrap_or_else(|| local_id(path));
+            let dest = app_support_dir().join("extensions").join(&id);
+            unpack_crx(&bytes, &dest)?;
+            Ok((id, dest))
+        });
+        match installed {
+            Ok((id, dest)) => self.add_extension(&id, &dest, "file"),
+            Err(error) => self.status = format!("Could not install that file: {error:#}"),
+        }
+    }
+
     pub(crate) fn remove_extension(&mut self, id: &str) {
         let record = self.model.lock().extensions.iter().find(|extension| extension.id == id).cloned();
         let last = self.model.lock().remove_extension(id).unwrap_or(false);
@@ -1199,7 +1238,7 @@ impl BrowserWindow {
         self.engine.extensions().remove_data(id, &self.active_store());
         // Only folders we unpacked ourselves are deleted, once no profile uses them; picked folders and examples stay.
         let root = app_support_dir().join("extensions");
-        if let Some(record) = record.filter(|record| last && record.source == "store" && record.path.starts_with(&root)) {
+        if let Some(record) = record.filter(|record| last && matches!(record.source.as_str(), "store" | "file") && record.path.starts_with(&root)) {
             let _ = std::fs::remove_dir_all(&record.path);
         }
         if last {
@@ -1207,21 +1246,29 @@ impl BrowserWindow {
         }
     }
 
+    /// What a new tab opens: an extension's new tab page (`chrome_url_overrides`) in place of the built-in one.
+    pub(crate) fn new_tab_url(&self) -> String {
+        let url = self.model.lock().settings.new_tab_url();
+        if url != "nxbrowser://home" {
+            return url;
+        }
+        self.engine.extensions().new_tab_override(&self.active_store()).unwrap_or(url)
+    }
+
     pub(crate) fn active_store(&self) -> String {
         self.model.lock().active_profile().map(|profile| profile.data_store_id.clone()).unwrap_or_default()
     }
 
-    /// What clicking an extension's button at window x `at` does: its popup (a popover under the
-    /// title bar there) or `onClicked` via WebKit, or its side panel in a slim window.
-    pub(crate) fn open_extension(&mut self, id: &str, at: f32) {
+    /// What clicking an extension's button at window point `at` does: its popup (a popover beside it in the rail,
+    /// under the title bar in a torn-off window) or `onClicked` via WebKit, or its side panel in a slim window.
+    pub(crate) fn open_extension(&mut self, id: &str, at: Point) {
         let meta = self.ext_meta.get(id).cloned().unwrap_or_default();
         match self.panel_url(id).filter(|_| !meta.popup) {
             Some(url) => self.open_extension_panel(id, &url),
             None => {
                 let (store, tab) = (self.active_store(), self.active_tab_id());
-                // Over the dock's extensions button in the main window, under the title bar in a torn-off one.
-                let (y, height) = self.popover_anchors.get(&Popover::Extensions).filter(|_| self.model.detached.is_none()).map_or((0., f64::from(self.titlebar_h())), |bounds| (f64::from(bounds.origin.y), f64::from(bounds.size.height)));
-                let anchor = [f64::from(at) - 13., y, 26., height];
+                let (x, y) = (f64::from(at.x), f64::from(at.y));
+                let anchor = if self.model.detached.is_some() { [x - 13., 0., 26., f64::from(self.titlebar_h())] } else { [x - 13., y - 13., 26., 26.] };
                 if !self.engine.extensions().perform_action(id, &store, tab.as_deref(), anchor) {
                     self.status = format!("Open a website to use {}", meta.name);
                     self.notify();
@@ -1398,62 +1445,9 @@ impl BrowserWindow {
         (WINDOW_FROM_SCALE + (1.0 - WINDOW_FROM_SCALE) * p, p)
     }
 
-    /// The title bar of a torn-off window; the main window has none, its rail and dock taking its place.
+    /// The title bar of a torn-off window; the main window has none, its rail taking its place.
     pub(crate) fn titlebar_h(&self) -> f32 {
         if self.model.detached.is_some() { TITLEBAR_H } else { 0.0 }
-    }
-
-    /// The main window's dock: its right edge and top now, and its top when open. Shut, it sits just below the
-    /// window, out of sight; it rises into the stage's foot, over the windows, centred on the stage.
-    pub(crate) fn dock_at(&self) -> Option<(f64, f64, f64)> {
-        if self.model.detached.is_some() {
-            return None;
-        }
-        let size = self.viewport();
-        let (width, height, rail) = (f64::from(size.width), f64::from(size.height), f64::from(crate::rail::RAIL_W));
-        let right = rail + (width - rail) / 2. + (self.spaces_w + DOCK_GAP + self.toolbar_w) / 2.;
-        let (open, shut) = (height - f64::from(SNAP_INSET) - DOCK_H, height + 2.);
-        Some((right, shut + (open - shut) * f64::from(self.dock.progress()), open))
-    }
-
-    /// Opens the dock while the pointer is on it, while what it opened is up, or while a window or tab is carried
-    /// down to it to drop on a space.
-    fn update_dock(&mut self) {
-        let low = f64::from(self.viewport().height) - 48.;
-        let carried = (self.gesture.is_some() || self.tab_drag.is_some()) && self.engine.pointer().is_some_and(|(_, y)| y > low);
-        let busy = matches!(self.popover, Some(Popover::History | Popover::Bookmarks | Popover::Extensions)) || self.history_modal || self.space_rename.is_some();
-        self.dock.set(self.dock_hovered || carried || busy, self.anim(DOCK_ANIM));
-    }
-
-    /// The dock's hover target, wider than its resting line, and the line itself, fading as the dock rises.
-    fn sync_dock(&mut self, pop: &mut crate::native::Pop, bars: &mut Vec<&'static str>) {
-        use crate::native::{Ink, Node};
-        if self.model.detached.is_some() {
-            return;
-        }
-        let p = f64::from(self.dock.progress());
-        let lerp = |from: f64, to: f64| from + (to - from) * p;
-        let size = self.viewport();
-        let (width, height, rail) = (f64::from(size.width), f64::from(size.height), f64::from(crate::rail::RAIL_W));
-        let center = rail + (width - rail) / 2.;
-        let open_w = self.spaces_w + DOCK_GAP + self.toolbar_w;
-        let (zone_w, zone_h) = (lerp(f64::from(DOCK_REST_W) + 56., open_w + 24.), lerp(14., DOCK_H + f64::from(SNAP_INSET) + 12.));
-        let enter = pop.act(|this| {
-            this.dock_hovered = true;
-            this.notify();
-        });
-        let leave = pop.act(|this| {
-            this.dock_hovered = false;
-            this.notify();
-        });
-        let zone = LogicalRect { x: center - zone_w / 2., y: height - zone_h, width: zone_w, height: zone_h };
-        self.engine.set_bar("dock-zone", zone, None, &Node::Watch { enter, leave, child: Box::new(Node::Spacer) });
-        let (line_w, line_h) = (f64::from(DOCK_REST_W), f64::from(DOCK_REST_H));
-        let line = LogicalRect { x: center - line_w / 2., y: height - 2. - line_h, width: line_w, height: line_h };
-        let pill = Node::Round { radius: line_h / 2., tint: Some(Ink::Tertiary), child: Box::new(Node::Spacer) };
-        self.engine.set_bar("dock-line", line, None, &pill);
-        self.engine.set_bar_alpha("dock-line", 1. - p);
-        bars.extend(["dock-zone", "dock-line"]);
     }
 
     fn title_h(&self) -> f64 {
@@ -1661,8 +1655,9 @@ impl BrowserWindow {
             }
         };
         let edge = match kind {
+            // Beside the rail in the main window; under the toolbar in a torn-off one.
             Popover::Downloads => browser_engine_macos::Edge::Right,
-            _ if self.model.detached.is_none() => browser_engine_macos::Edge::Above,
+            _ if self.model.detached.is_none() => browser_engine_macos::Edge::Right,
             _ => browser_engine_macos::Edge::Below,
         };
         // Opened from the keyboard before its button was drawn: under the title bar's right end, or by the rail.
@@ -2254,7 +2249,6 @@ impl BrowserWindow {
         self.sync_homes();
         self.sync_find();
         self.sync_toast();
-        self.update_dock();
         let (tabs, active_session, all_tabs) = {
             let model = self.model.lock();
             (model.session_tabs().into_iter().cloned().collect::<Vec<_>>(), model.active_session_id.clone(), model.tabs.clone())
@@ -2304,9 +2298,8 @@ impl BrowserWindow {
             }
             for tab in &tabs {
                 let entry = self.chrome.get(&tab.id);
-                let minimized = entry.is_some_and(|chrome| chrome.minimized);
                 let covered = maximized && !entry.is_some_and(|chrome| chrome.maximized);
-                if minimized || covered || !self.is_front(&tab.id) {
+                if self.shelved(&tab.id) || covered || !self.is_front(&tab.id) {
                     self.engine.place_tab(&tab.id, None);
                 }
             }
@@ -2315,6 +2308,7 @@ impl BrowserWindow {
         if self.place_windows() {
             self.notify();
         }
+        self.start_shelving();
         self.request_terminal_focus();
         self.shell.set_drag_zones(self.drag_zones());
         self.shell.animate(self.animating());
@@ -2389,6 +2383,7 @@ impl BrowserWindow {
             None => {}
         }
         self.opened.retain(|_, at| at.elapsed() < WINDOW_ANIM);
+        self.shelving.retain(|_, shelving| shelving.since.elapsed() < SHELF_ANIM);
         self.slides.retain(|_, (_, at)| at.elapsed() < SLIDE_ANIM);
         if self.landing().is_none() {
             self.tab_landing = None;
@@ -2450,13 +2445,13 @@ impl BrowserWindow {
         self.reorder_lists.clear();
         self.list_arrangements.clear();
         self.sync_rail(&mut pop, &mut bars);
-        self.sync_dock(&mut pop, &mut bars);
         if self.model.detached.is_some() {
             // A torn-off window keeps its title bar and the lights in a row along it.
             self.engine.place_traffic_lights((12., 8.), false);
         }
         self.sync_toolbar(&mut pop, &mut bars);
         self.sync_spaces(&mut pop, &mut bars, tabs);
+        self.sync_shelf(&mut pop, &mut bars, tabs);
         self.sync_frames(&mut pop, tabs);
         self.sync_drag_views(&mut bars, tabs);
         self.engine.keep_bars(&bars);
@@ -2869,12 +2864,11 @@ impl BrowserWindow {
                 let x = f64::from(position.x - bounds.origin.x) as f32;
                 let y = f64::from(position.y - bounds.origin.y) as f32;
                 gesture.snap = snap_zone(x, y, sw, sh);
-                // Up on the spaces bar the window is carried to another space instead of snapped;
-                // left over the profile rail, to another profile.
-                let over_rail = x < 0.0 && self.rail_badges.len() > 1;
-                let over_bar = (y < 0.0 && self.space_chips.len() > 1) || over_rail;
+                // Left over the rail the window is carried to another space or profile instead of snapped.
+                let over_bar = x < 0.0 && (self.rail_badges.len() > 1 || self.space_chips.len() > 1);
                 self.lift.set(over_bar, self.anim(LIFT_ANIM));
-                if over_rail {
+                let space = self.space_chips.iter().find(|(_, chip)| chip.contains(&position)).map(|(id, _)| id.clone());
+                if over_bar && space.is_none() {
                     gesture.snap = None;
                     let profile = self.rail_badges.iter().find(|(_, badge)| badge.contains(&position)).map(|(id, _)| id.clone());
                     let active = self.model.lock().active_profile_id.clone();
@@ -2898,9 +2892,8 @@ impl BrowserWindow {
                     }
                 } else if over_bar {
                     gesture.snap = None;
-                    let space = self.space_chips.iter().find(|(_, chip)| chip.contains(&position)).map(|(id, _)| id.clone());
                     let active = self.model.lock().active_session_id.clone();
-                    // Hovering a space opens it, taking the window along to be dragged down into it.
+                    // Hovering a space opens it, taking the window along to be dragged back into it.
                     if let Some(space) = space.filter(|space| *space != active) {
                         let group = self.group_id(&gesture.tab_id);
                         let ids = self.chrome.keys().filter(|id| self.group_of(id) == group).cloned().collect::<Vec<_>>();
@@ -3069,7 +3062,7 @@ impl BrowserWindow {
             let Some(entry) = self.chrome.get(&id).cloned() else {
                 continue;
             };
-            if entry.minimized || !self.is_front(&id) || !current.contains(&id) || carried.as_deref() == Some(id.as_str()) {
+            if self.shelved(&id) || !self.is_front(&id) || !current.contains(&id) || carried.as_deref() == Some(id.as_str()) {
                 self.engine.place_tab(&id, None);
                 continue;
             }
@@ -3099,7 +3092,11 @@ impl BrowserWindow {
                 let size = (rect.width, rect.height);
                 resized |= self.page_sizes.insert(id.clone(), size) != Some(size);
             }
-            self.engine.place_tab(&id, Some(rect.clone()));
+            // A web page reaches up under its title strip and scrolls beneath it, as in Safari.
+            let under = if self.page_under_strip(&id) { self.strip_cover() } else { 0. };
+            let placed = LogicalRect { y: rect.y - under, height: rect.height + under, ..rect.clone() };
+            self.engine.place_tab(&id, Some(placed));
+            self.engine.set_page_top(&id, under);
             self.engine.set_alpha(&id, f64::from(alpha));
             let shell = LogicalRect {
                 x: origin_x + f64::from(frame.x),
@@ -3270,8 +3267,10 @@ impl BrowserWindow {
     pub(crate) fn focus_window(&mut self, id: &str) {
         self.order.retain(|existing| existing != id);
         self.order.push(id.to_string());
-        if let Some(entry) = self.chrome.get_mut(id) {
-            entry.minimized = false;
+        let unshelved = self.chrome.get_mut(id).is_some_and(|entry| std::mem::take(&mut entry.minimized));
+        // Back from the shelf: it grows out of its chip.
+        if unshelved && !self.reduce_motion && self.shelf_rects.contains_key(id) {
+            self.shelving.insert(id.to_string(), Shelving { into: false, since: Instant::now(), started: false });
         }
         if self.active_tab_id().as_deref() != Some(id) {
             self.with_model(|model| { let _ = model.activate_tab(id); });
@@ -3289,14 +3288,26 @@ impl BrowserWindow {
         model.tab_profile(id).filter(|profile| profile.id != model.active_profile_id).cloned()
     }
 
+    /// Whether tab `id`'s page reaches up under its title strip: web pages do; new tab pages, terminals and
+    /// torn-off windows (no strip) start below it.
+    pub(crate) fn page_under_strip(&self, id: &str) -> bool {
+        // A new tab page too, so its surface runs on under the strip with no seam; a terminal's screen starts below.
+        let home = || self.engine.has_home(id) && !self.model.lock().tabs.iter().any(|tab| tab.id == id && is_terminal(&tab.url));
+        !self.tab_window && (self.engine.has_page(id) || home())
+    }
+
+    /// How far down a page reaching under its title strip is covered by it.
+    pub(crate) fn strip_cover(&self) -> f64 {
+        if self.tab_window { 0. } else { self.title_h() - PAGE_INSET }
+    }
+
     fn shown_tabs<'a>(&self, tabs: &'a [browser_core::Tab]) -> Vec<&'a browser_core::Tab> {
         let maximized = tabs.iter().any(|tab| self.chrome.get(&tab.id).is_some_and(|chrome| chrome.maximized));
         tabs.iter()
             .filter(|tab| {
                 let entry = self.chrome.get(&tab.id);
-                let minimized = entry.is_some_and(|chrome| chrome.minimized);
                 let covered = maximized && !entry.is_some_and(|chrome| chrome.maximized);
-                !minimized && !covered && self.is_front(&tab.id)
+                !self.shelved(&tab.id) && !covered && self.is_front(&tab.id)
             })
             .collect()
     }
@@ -3305,7 +3316,34 @@ impl BrowserWindow {
         let entry = self.chrome.entry(id.to_string()).or_default();
         entry.minimized = true;
         entry.maximized = false;
+        if !self.reduce_motion {
+            self.shelving.insert(id.to_string(), Shelving { into: true, since: Instant::now(), started: false });
+        }
         self.notify();
+    }
+
+    /// Minimized and out of sight: a window flying into the shelf shows until it lands.
+    fn shelved(&self, id: &str) -> bool {
+        self.chrome.get(id).is_some_and(|entry| entry.minimized) && !self.shelving.get(id).is_some_and(|shelving| shelving.into)
+    }
+
+    /// Starts the flights asked for since the last frame, once the windows and the shelf's chips are placed.
+    fn start_shelving(&mut self) {
+        let Some(stage) = self.stage_bounds else {
+            return;
+        };
+        let (ox, oy) = (f64::from(stage.origin.x), f64::from(stage.origin.y));
+        let waiting = self.shelving.iter().filter(|(_, shelving)| !shelving.started).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in waiting {
+            if let (Some(frame), Some(chip)) = (self.visual_frame(&id), self.shelf_rects.get(&id).cloned()) {
+                let shell = LogicalRect { x: ox + f64::from(frame.x), y: oy + f64::from(frame.y), width: f64::from(frame.w), height: f64::from(frame.h) };
+                let into = self.shelving.get(&id).is_some_and(|shelving| shelving.into);
+                self.engine.morph_window(&id, &self.group_id(&id), shell, chip, into);
+            }
+            if let Some(shelving) = self.shelving.get_mut(&id) {
+                shelving.started = true;
+            }
+        }
     }
 
     fn toggle_maximize(&mut self, id: &str) {
@@ -3525,7 +3563,8 @@ impl BrowserWindow {
     pub(crate) fn new_tab_in(&mut self, id: &str, url: Option<&str>) {
         if self.chrome.get(id).is_some_and(|chrome| chrome.panel.is_some()) {
             // A side panel holds only its extension page: the new tab gets a regular window.
-            let Ok(new) = self.with_model(|model| model.create_tab(&url.map_or_else(|| model.settings.new_tab_url(), str::to_string))) else {
+            let page = url.map_or_else(|| self.new_tab_url(), str::to_string);
+            let Ok(new) = self.with_model(|model| model.create_tab(&page)) else {
                 return;
             };
             self.focus_window(&new);
@@ -3535,7 +3574,8 @@ impl BrowserWindow {
         let group = self.group_id(id);
         let mut chrome = self.chrome.get(id).cloned().unwrap_or_default();
         chrome.window = Some(group);
-        let created = self.with_model(|model| model.create_tab_beside(&url.map_or_else(|| model.settings.new_tab_url(), str::to_string), id));
+        let page = url.map_or_else(|| self.new_tab_url(), str::to_string);
+        let created = self.with_model(|model| model.create_tab_beside(&page, id));
         let Ok(new) = created else {
             return;
         };
@@ -3749,7 +3789,8 @@ impl BrowserWindow {
         };
         let along = |p: Point| if vertical { p.y } else { p.x };
         let across = |p: Point| if vertical { p.x } else { p.y };
-        let probe = origin + point(size.width / 2., size.height / 2.);
+        // The centre of the pill drawn under the pointer, which is narrower than a wide slot.
+        let probe = origin + point(frames::drag_pill_w(f64::from(size.width)) as f32 / 2., size.height / 2.);
         let (length, depth) = if vertical { (size.height, size.width) } else { (size.width, size.height) };
         let mut target = None;
         for (key, ids) in &rows {
@@ -3938,11 +3979,13 @@ impl BrowserWindow {
     }
 
     fn animating(&self) -> bool {
-        self.dock.running()
-            || self.toast.1.elapsed() < TOAST_IN
+        self.toast.1.elapsed() < TOAST_IN
             || self.toast_fading()
             || self.load_moving()
             || !self.opened.is_empty()
+            || !self.shelving.is_empty()
+            || self.shelf_pop.running()
+            || self.shelf_gone.is_some()
             || !self.slides.is_empty()
             || self.tab_landing.is_some()
             || self.lift.running()
@@ -4242,7 +4285,8 @@ const TAP_SLOP: f32 = 6.0;
 const TEAR_OFF_MARGIN: f32 = 48.0;
 /// On a side edge, this close to the top or bottom snaps to a quarter.
 const SNAP_CORNER: f32 = 72.0;
-const SNAP_INSET: f32 = 8.0;
+/// The gap between windows, and between them and the stage's edges.
+const SNAP_INSET: f32 = 6.0;
 /// Window edges within this distance stick to the stage or a neighbour.
 const MAGNET: f32 = 12.0;
 const RESTORE_DRAG: f32 = 6.0;
@@ -4448,6 +4492,8 @@ const LAND_ANIM: Duration = Duration::from_millis(280);
 /// Width a window shrinks to while carried over the spaces bar.
 const LIFT_W: f32 = 140.0;
 const WINDOW_ANIM: Duration = Duration::from_millis(170);
+/// A window's flight into the shelf (the engine's, a touch longer so it lands before the window hides) or out of it.
+const SHELF_ANIM: Duration = Duration::from_millis(240);
 const SLIDE_ANIM: Duration = Duration::from_millis(220);
 const WINDOW_FROM_SCALE: f32 = 0.94;
 /// How often each window polls the engine, model and terminals.
@@ -4455,13 +4501,6 @@ const TICK: Duration = Duration::from_millis(250);
 /// How long the stage keeps its size before window layouts are saved.
 const STAGE_SETTLE: Duration = Duration::from_millis(300);
 const TOAST_IN: Duration = Duration::from_millis(180);
-const DOCK_ANIM: Duration = Duration::from_millis(260);
-/// The dock's resting line, in the stage's foot inset (2pt + 5pt < SNAP_INSET).
-const DOCK_REST_W: f32 = 56.0;
-const DOCK_REST_H: f32 = 5.0;
-/// The open dock's capsules, and the gap between the spaces and the tools.
-pub(crate) const DOCK_H: f64 = 26.0;
-pub(crate) const DOCK_GAP: f64 = 8.0;
 const TOAST_LIFE: Duration = Duration::from_millis(2800);
 const LOAD_FADE: Duration = Duration::from_millis(300);
 const ZOOM_LEVELS: [f64; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
@@ -4891,9 +4930,9 @@ mod tests {
             (frame.x, frame.y, frame.w, frame.h)
         };
         // Hanging off the right and bottom: moved in, size kept.
-        assert_eq!(fit(500.0, 400.0, 400.0, 300.0), (392.0, 292.0, 400.0, 300.0));
+        assert_eq!(fit(500.0, 400.0, 400.0, 300.0), (394.0, 294.0, 400.0, 300.0));
         // Larger than the stage: shrunk to fit inside its margins.
-        assert_eq!(fit(100.0, 50.0, 1200.0, 900.0), (8.0, 8.0, 784.0, 584.0));
+        assert_eq!(fit(100.0, 50.0, 1200.0, 900.0), (6.0, 6.0, 788.0, 588.0));
         // Already on the stage: untouched.
         assert_eq!(fit(20.0, 30.0, 300.0, 200.0), (20.0, 30.0, 300.0, 200.0));
     }
@@ -5048,11 +5087,11 @@ mod tests {
     #[test]
     fn snapped_halves_tile_the_stage() {
         let (l, r) = (Snap::Left.frame(1000., 700.), Snap::Right.frame(1000., 700.));
-        assert_eq!((l.x, l.y, l.w, l.h), (8., 8., 488., 684.));
-        assert_eq!((r.x, r.w), (504., 488.));
-        assert_eq!(r.x + r.w, 1000. - 8.);
+        assert_eq!((l.x, l.y, l.w, l.h), (6., 6., 491., 688.));
+        assert_eq!((r.x, r.w), (503., 491.));
+        assert_eq!(r.x + r.w, 1000. - 6.);
         let q = Snap::BottomRight.frame(1000., 700.);
-        assert_eq!((q.x, q.y, q.w, q.h), (504., 354., 488., 338.));
+        assert_eq!((q.x, q.y, q.w, q.h), (503., 353., 491., 341.));
     }
 
     #[test]
@@ -5067,12 +5106,12 @@ mod tests {
         let mut left = Snap::Left.frame(1000., 700.);
         left.w = 300.;
         let right = fit_snap(Snap::Right, 1000., 700., &[(Snap::Left, left)]);
-        assert_eq!((right.x, right.x + right.w), (left.x + left.w + SNAP_INSET, 992.));
+        assert_eq!((right.x, right.x + right.w), (left.x + left.w + SNAP_INSET, 994.));
         // A quarter under a shortened quarter in the same column takes the rest of the height.
         let mut top = Snap::TopRight.frame(1000., 700.);
         top.h = 200.;
         let bottom = fit_snap(Snap::BottomRight, 1000., 700., &[(Snap::TopRight, top), (Snap::Left, left)]);
-        assert_eq!((bottom.x, bottom.y, bottom.y + bottom.h), (right.x, top.y + top.h + SNAP_INSET, 692.));
+        assert_eq!((bottom.x, bottom.y, bottom.y + bottom.h), (right.x, top.y + top.h + SNAP_INSET, 694.));
         // No room left for a window: fall back to the plain half.
         left.w = 900.;
         assert_eq!(fit_snap(Snap::Right, 1000., 700., &[(Snap::Left, left)]).x, Snap::Right.frame(1000., 700.).x);
@@ -5088,10 +5127,10 @@ mod tests {
             assert!((f.x - want.x).abs() < 0.01 && (f.w - want.w).abs() < 0.01 && (f.y - want.y).abs() < 0.01 && (f.h - want.h).abs() < 0.01, "{snap:?}");
         }
         // A dragged split at 60% stays at 60%, one inset gap apart.
-        let l = Frame { x: 8., y: 8., w: 592., h: 684. };
-        let r = Frame { x: 608., y: 8., w: 384., h: 684. };
+        let l = Frame { x: 6., y: 6., w: 594., h: 688. };
+        let r = Frame { x: 606., y: 6., w: 388., h: 688. };
         let (l, r) = (rescale_snapped(l, 1000., 700., 2000., 700.), rescale_snapped(r, 1000., 700., 2000., 700.));
-        assert_eq!((l.x + l.w, r.x, r.x + r.w), (1204., 1212., 1992.));
+        assert_eq!((l.x + l.w, r.x, r.x + r.w), (1203., 1209., 1994.));
     }
 
     #[test]
@@ -5099,16 +5138,16 @@ mod tests {
         let all = Edges { left: true, right: true, top: true, bottom: true };
         // Near the left inset: pulled onto it, size kept.
         let f = magnet(Frame { x: 15., y: 200., w: 300., h: 200. }, all, &[], 1000., 700.);
-        assert_eq!((f.x, f.y, f.w, f.h), (8., 200., 300., 200.));
+        assert_eq!((f.x, f.y, f.w, f.h), (6., 200., 300., 200.));
         // Next to a neighbour: sits one inset away from its right edge.
         let other = Frame { x: 100., y: 100., w: 300., h: 300. };
         let f = magnet(Frame { x: 412., y: 150., w: 200., h: 200. }, all, &[other], 1000., 700.);
-        assert_eq!(f.x, 408.);
+        assert_eq!(f.x, 406.);
         // A neighbour far below does not attract sideways.
         let low = Frame { x: 100., y: 600., w: 300., h: 50. };
         assert_eq!(magnet(Frame { x: 412., y: 100., w: 200., h: 200. }, all, &[low], 1000., 700.).x, 412.);
         // Resizing the right edge only moves that edge.
         let f = magnet(Frame { x: 300., y: 200., w: 685., h: 200. }, Edges::right(), &[], 1000., 700.);
-        assert_eq!((f.x, f.w), (300., 692.));
+        assert_eq!((f.x, f.w), (300., 694.));
     }
 }

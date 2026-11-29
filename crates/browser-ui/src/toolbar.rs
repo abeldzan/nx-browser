@@ -1,5 +1,5 @@
-//! The tools at the title bar's right end: pinned extensions, find, history, bookmarks and extensions, in one
-//! Liquid Glass capsule.
+//! A torn-off window's tools, which the main window keeps in its rail: pinned extensions, page actions, find,
+//! windows, history, bookmarks and extensions, in one Liquid Glass capsule at the title bar's right end.
 
 use crate::native::{text, Ink, Key, Node, Pop, Style, Weight};
 use crate::window::{BrowserWindow, Popover};
@@ -11,55 +11,31 @@ const HEIGHT: f64 = 26.;
 
 impl BrowserWindow {
     pub(crate) fn sync_toolbar(&mut self, pop: &mut Pop, bars: &mut Vec<&'static str>) {
+        if self.model.detached.is_none() {
+            return;
+        }
         let mut tools = Vec::new();
         if self.store_page_id().is_some() {
-            let add = pop.act(|this| {
-                if let Some(id) = this.store_page_id() {
-                    this.install_from_store(id);
-                }
-                this.notify();
-            });
-            tools.push(Node::Button { title: "Add to NxBrowser".into(), action: add, style: Style::Primary, key: Key::None, enabled: true });
+            tools.push(Node::Button { title: "Add to NxBrowser".into(), action: self.add_from_store(pop), style: Style::Primary, key: Key::None, enabled: true });
         }
-        let (store, tab) = (self.active_store(), self.active_tab_id());
-        let pinned = self.model.lock().extensions.iter().filter(|extension| extension.enabled && extension.pinned).cloned().collect::<Vec<_>>();
-        for extension in pinned {
-            let id = extension.id.clone();
-            let icon = self.ext_meta.get(&id).and_then(|meta| meta.icon.clone());
-            let badge = self.engine.extensions().badge(&id, &store, tab.as_deref());
-            let open = pop.act(move |this| {
-                let x = this.engine.pointer().map_or(0., |(x, _)| x as f32);
-                this.open_extension(&id, x);
-            });
-            let item = button(open, crate::extensions::extension_image(&extension.name, icon, 16.));
-            tools.push(if badge.is_empty() { item } else { Node::Overlay { child: Box::new(item), corner: Box::new(text(badge, 8., Weight::Semibold, Ink::Accent)) } });
-        }
-        if self.model.detached.is_some() {
-            // Torn-off windows: the visible way back, besides dropping the title bar on the main one.
-            let merge = pop.act(|this| {
-                this.merge_requested = true;
-                this.notify();
-            });
-            tools.push(button(merge, glyph("rectangle.portrait.and.arrow.right")));
-        }
+        tools.extend(self.pinned_extensions(pop, button));
+        // The visible way back, besides dropping the title bar on the main window's rail.
+        let merge = pop.act(|this| {
+            this.merge_requested = true;
+            this.notify();
+        });
+        tools.push(button(merge, glyph("rectangle.portrait.and.arrow.right")));
         if matches!(crate::update::status(), crate::update::Status::Ready { .. }) {
             let restart = pop.act(|_| crate::update::restart());
             tools.push(Node::Button { title: "Restart to Update".into(), action: restart, style: Style::Primary, key: Key::None, enabled: true });
         }
-        let find = pop.act(|this| {
-            if this.find_here() {
-                this.close_find();
-            } else {
-                this.open_find();
-            }
-            this.notify();
-        });
+        let mut anchors = Vec::new();
+        let find = pop.act(Self::toggle_find);
         tools.push(selected(self.find_here(), button(find, glyph("magnifyingglass"))));
         if !self.tab_window {
             let windows = pop.act(|this| this.open_windows_menu());
             tools.push(button(windows, glyph("square.on.square")));
         }
-        let mut anchors = Vec::new();
         for (kind, icon, on) in [
             (Popover::History, glyph("clock"), self.popover == Some(Popover::History) || self.history_modal),
             (Popover::Bookmarks, glyph("bookmark"), self.popover == Some(Popover::Bookmarks)),
@@ -70,28 +46,56 @@ impl BrowserWindow {
             tools.push(selected(on, button(toggle, icon)));
         }
         let content = Node::Column { gap: 0., pad: (4., (HEIGHT - 22.) / 2.), children: vec![Node::Row { gap: 2., children: tools }] };
-        // The dock's right end in the main window; a torn-off window's title bar's right end.
-        let (right, top, open) = match self.dock_at() {
-            Some((right, top, open)) => (right, top + (crate::window::DOCK_H - HEIGHT) / 2., open - top),
-            None => (f64::from(self.viewport().width) - 8., (f64::from(self.titlebar_h()) - HEIGHT) / 2., 0.),
-        };
-        self.toolbar_w = self.engine.set_bar("toolbar", LogicalRect { x: right, y: top, width: 0., height: HEIGHT }, Some(HEIGHT / 2.), &content);
+        let (right, top) = (f64::from(self.viewport().width) - 8., (f64::from(self.titlebar_h()) - HEIGHT) / 2.);
+        self.engine.set_bar("toolbar", LogicalRect { x: right, y: top, width: 0., height: HEIGHT }, Some(HEIGHT / 2.), &content);
         bars.push("toolbar");
         for (action, frame) in self.engine.bar_items("toolbar") {
             if let Some((_, kind)) = anchors.iter().find(|(toggle, _)| *toggle == action) {
-                // Where the button is once the dock is up, which it is while what it opened is.
-                let y = frame.y + open;
-                let bounds = Bounds::new(point(frame.x as f32, y as f32), size(frame.width as f32, frame.height as f32));
+                let bounds = Bounds::new(point(frame.x as f32, frame.y as f32), size(frame.width as f32, frame.height as f32));
                 self.popover_anchors.insert(*kind, bounds);
             }
         }
+    }
+
+    /// Installs the Chrome Web Store listing the active page shows.
+    pub(crate) fn add_from_store(&self, pop: &mut Pop) -> u32 {
+        pop.act(|this| {
+            if let Some(id) = this.store_page_id() {
+                this.install_from_store(id);
+            }
+            this.notify();
+        })
+    }
+
+    /// A button per enabled, pinned extension (`wrap` making its icon one), badged as the extension sets it; a click
+    /// runs its action at the pointer.
+    pub(crate) fn pinned_extensions(&mut self, pop: &mut Pop, wrap: fn(u32, Node) -> Node) -> Vec<Node> {
+        let (store, tab) = (self.active_store(), self.active_tab_id());
+        let pinned = self.model.lock().extensions.iter().filter(|extension| extension.enabled && extension.pinned).cloned().collect::<Vec<_>>();
+        pinned
+            .into_iter()
+            .map(|extension| {
+                let id = extension.id.clone();
+                // WebKit's icon follows `action.setIcon`; the manifest's stands in until the extension has loaded.
+                let icon = self.engine.extensions().action_icon(&id, &store, tab.as_deref()).or_else(|| self.ext_meta.get(&id).and_then(|meta| meta.icon.clone()));
+                let badge = self.engine.extensions().badge(&id, &store, tab.as_deref());
+                let enabled = self.engine.extensions().action_enabled(&id, &store, tab.as_deref());
+                let open = pop.act(move |this| {
+                    let (x, y) = this.engine.pointer().unwrap_or_default();
+                    this.open_extension(&id, point(x as f32, y as f32));
+                });
+                let image = crate::extensions::extension_image(&extension.name, icon, 16.);
+                let item = Node::Tip { tip: extension.name.clone(), child: Box::new(wrap(open, if enabled { image } else { Node::Faded(Box::new(image)) })) };
+                if badge.is_empty() { item } else { Node::Overlay { child: Box::new(item), corner: Box::new(text(badge, 8., Weight::Semibold, Ink::Accent)) } }
+            })
+            .collect()
     }
 }
 
 impl BrowserWindow {
     /// This space's windows, as Safari's tab overview button lists tabs: picking one brings it forward (back from
     /// minimized too); then tiling on or off.
-    fn open_windows_menu(&mut self) {
+    pub(crate) fn open_windows_menu(&mut self) {
         let tabs = self.model.lock().session_tabs().into_iter().cloned().collect::<Vec<_>>();
         let mut rows = Vec::new();
         let mut seen = Vec::new();
@@ -113,6 +117,18 @@ impl BrowserWindow {
         rows.push(crate::settings::menu_item(label, true, move |this| this.toggle_free(&session)));
         let (x, y) = self.engine.pointer().unwrap_or_default();
         self.show_menu(rows, point(x as f32, y as f32));
+    }
+}
+
+impl BrowserWindow {
+    /// Opens the find bar, or closes it when it is open here.
+    pub(crate) fn toggle_find(&mut self) {
+        if self.find_here() {
+            self.close_find();
+        } else {
+            self.open_find();
+        }
+        self.notify();
     }
 }
 

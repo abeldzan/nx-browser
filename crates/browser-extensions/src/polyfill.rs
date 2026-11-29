@@ -15,23 +15,34 @@ pub fn patch_missing_apis(dir: &Path) -> anyhow::Result<()> {
     let manifest_path = dir.join("manifest.json");
     let text = std::fs::read_to_string(&manifest_path)?;
     let mut manifest: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
-    let background = &mut manifest["background"];
     let mut changed = false;
-    if let Some(worker) = background["service_worker"].as_str().filter(|worker| *worker != WORKER_FILE).map(str::to_string) {
-        let worker = worker.trim_start_matches('/');
-        let loader = if background["type"] == "module" {
-            format!("import '/{POLYFILL_FILE}';\nimport '/{worker}';\n")
-        } else {
-            format!("importScripts('/{POLYFILL_FILE}', '/{worker}');\n")
-        };
-        std::fs::write(dir.join(WORKER_FILE), loader)?;
-        background["service_worker"] = WORKER_FILE.into();
-        changed = true;
-    } else if let Some(scripts) = background["scripts"].as_array_mut() {
-        if scripts.first().and_then(Value::as_str) != Some(POLYFILL_FILE) {
-            scripts.insert(0, POLYFILL_FILE.into());
+    // `get_mut`, not `[]`: indexing a missing key for writing adds it as null, which WebKit then reads.
+    if let Some(background) = manifest.get_mut("background") {
+        if let Some(worker) = background["service_worker"].as_str().filter(|worker| *worker != WORKER_FILE).map(str::to_string) {
+            let worker = worker.trim_start_matches('/');
+            let loader = if background["type"] == "module" {
+                format!("import '/{POLYFILL_FILE}';\nimport '/{worker}';\n")
+            } else {
+                format!("importScripts('/{POLYFILL_FILE}', '/{worker}');\n")
+            };
+            std::fs::write(dir.join(WORKER_FILE), loader)?;
+            background["service_worker"] = WORKER_FILE.into();
             changed = true;
+        } else if let Some(scripts) = background.get_mut("scripts").and_then(Value::as_array_mut) {
+            if scripts.first().and_then(Value::as_str) != Some(POLYFILL_FILE) {
+                scripts.insert(0, POLYFILL_FILE.into());
+                changed = true;
+            }
         }
+    }
+    // The polyfill's `chrome.downloads` reaches the app through native messaging, which WebKit only opens with this permission.
+    let asks = |key: &str, permission: &str| manifest[key].as_array().is_some_and(|list| list.iter().any(|entry| entry == permission));
+    if (asks("permissions", "downloads") || asks("optional_permissions", "downloads")) && !asks("permissions", "nativeMessaging") {
+        match manifest.get_mut("permissions").and_then(Value::as_array_mut) {
+            Some(permissions) => permissions.push("nativeMessaging".into()),
+            None => manifest["permissions"] = serde_json::json!(["nativeMessaging"]),
+        }
+        changed = true;
     }
     if changed {
         std::fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
@@ -161,7 +172,7 @@ mod tests {
     fn patches_module_worker_and_pages_once() {
         let dir = std::env::temp_dir().join(format!("nx-polyfill-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("manifest.json"), r#"{"background":{"service_worker":"sw.js","type":"module"}}"#).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"background":{"service_worker":"sw.js","type":"module"},"permissions":["downloads"]}"#).unwrap();
         std::fs::write(dir.join("src/panel.html"), "<html><head><title>x</title></head></html>").unwrap();
         std::fs::write(dir.join("src/inject.js"), "run({world:chrome.scripting.ExecutionWorld.MAIN})").unwrap();
         std::fs::write(dir.join("src/senders.js"), "u.startsWith(`chrome-extension://${id}/`)").unwrap();
@@ -171,6 +182,7 @@ mod tests {
         patch_missing_apis(&dir).unwrap();
         let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["background"]["service_worker"], WORKER_FILE);
+        assert_eq!(manifest["permissions"], serde_json::json!(["downloads", "nativeMessaging"]));
         assert_eq!(std::fs::read_to_string(dir.join(WORKER_FILE)).unwrap(), "import '/nx-polyfill.js';\nimport '/sw.js';\n");
         let html = std::fs::read_to_string(dir.join("src/panel.html")).unwrap();
         assert_eq!(html, "<html><head><script src=\"/nx-polyfill.js\"></script><title>x</title></head></html>");
@@ -185,6 +197,22 @@ mod tests {
             "(globalThis.nxRuntime||chrome.runtime).onSuspend.addListener(f);(globalThis.nxTabs||browser.tabs).group(g);(globalThis.nxDeclarativeNetRequest||chrome.declarativeNetRequest).HeaderOperation.SET"
         );
         assert_eq!(std::fs::read_to_string(dir.join(POLYFILL_FILE)).unwrap(), POLYFILL, "the polyfill itself is left alone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn downloads_get_the_app_bridge_without_inventing_a_background() {
+        let dir = std::env::temp_dir().join(format!("nx-polyfill-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"name":"x","optional_permissions":["downloads"]}"#).unwrap();
+        patch_missing_apis(&dir).unwrap();
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["permissions"], serde_json::json!(["nativeMessaging"]));
+        assert!(manifest.get("background").is_none());
+        std::fs::write(dir.join("manifest.json"), r#"{"background":{"page":"bg.html"},"permissions":["downloads"]}"#).unwrap();
+        patch_missing_apis(&dir).unwrap();
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["background"], serde_json::json!({ "page": "bg.html" }), "a background page stays as it was");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -120,41 +120,122 @@
     onClosed: event(),
   });
 
+  // Binary payloads cross extension ports, which carry JSON only, as base64.
+  const toBase64 = (buffer) => {
+    const bytes = new Uint8Array(buffer);
+    let text = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(text);
+  };
+  const fromBase64 = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0)).buffer;
+
   // WebKit runs extension service workers on the web process's main thread, and its worker
   // WebSocket blocks that thread waiting on itself: `new WebSocket()` freezes the extension's
   // process for good, popups included (Bitwarden opens one for live sync right after login).
-  // A socket that fails like a dropped connection lets the extension retry or fall back instead.
-  if (typeof ServiceWorkerGlobalScope !== "undefined" && g instanceof ServiceWorkerGlobalScope && g.WebSocket) {
-    class UnavailableWebSocket extends EventTarget {
-      constructor(url) {
+  // So a worker's sockets run in the extension's hidden keep-alive page (see below), whose window
+  // WebSocket doesn't, over a port; without that page they fail like a dropped connection.
+  const WS_TUNNEL = "nx-websocket";
+  if (typeof ServiceWorkerGlobalScope !== "undefined" && g instanceof ServiceWorkerGlobalScope && g.WebSocket && chrome.runtime && chrome.runtime.connect) {
+    class TunnelWebSocket extends EventTarget {
+      constructor(url, protocols) {
         super();
-        this.url = String(url);
+        this.url = new URL(String(url)).href;
         this.protocol = "";
         this.extensions = "";
         this.binaryType = "blob";
         this.bufferedAmount = 0;
         this.readyState = 0;
         this.onopen = this.onmessage = this.onerror = this.onclose = null;
-        setTimeout(() => {
+        this._sends = Promise.resolve();
+        const fire = (event) => {
+          this.dispatchEvent(event);
+          const handler = this[`on${event.type}`];
+          if (typeof handler === "function") handler.call(this, event);
+        };
+        const closed = (code, reason, wasClean) => {
+          if (this.readyState === 3) return;
           this.readyState = 3;
-          const error = new Event("error");
-          this.dispatchEvent(error);
-          if (this.onerror) this.onerror(error);
-          const close = new CloseEvent("close", { code: 1006, reason: "WebSocket is unavailable in WebKit extension service workers" });
-          this.dispatchEvent(close);
-          if (this.onclose) this.onclose(close);
-        }, 0);
+          if (!wasClean) fire(new Event("error"));
+          fire(new CloseEvent("close", { code, reason, wasClean }));
+        };
+        try {
+          this._port = chrome.runtime.connect({ name: WS_TUNNEL });
+        } catch (_) {
+          setTimeout(() => closed(1006, "", false), 0);
+          return;
+        }
+        this._port.onMessage.addListener((message) => {
+          if (message.open) {
+            this.readyState = 1;
+            this.protocol = message.protocol || "";
+            this.extensions = message.extensions || "";
+            fire(new Event("open"));
+          } else if (message.close) {
+            closed(message.code, message.reason || "", !!message.clean);
+          } else if (message.binary !== undefined) {
+            const data = message.binary ? fromBase64(message.data) : message.data;
+            fire(new MessageEvent("message", { data: message.binary && this.binaryType === "blob" ? new Blob([data]) : data, origin: new URL(this.url).origin }));
+          }
+        });
+        this._port.onDisconnect.addListener(() => {
+          void chrome.runtime.lastError;
+          closed(1006, "", false);
+        });
+        this._port.postMessage({ url: this.url, protocols: [].concat(protocols === undefined ? [] : protocols) });
       }
-      send() {
-        throw new DOMException("WebSocket is closed", "InvalidStateError");
+      send(data) {
+        if (this.readyState === 0) throw new DOMException("WebSocket is still connecting", "InvalidStateError");
+        if (this.readyState !== 1) return;
+        // In order, though a Blob takes a moment to read.
+        this._sends = this._sends.then(async () => {
+          if (typeof data === "string") return this._port.postMessage({ data, binary: false });
+          const buffer = data instanceof Blob ? await data.arrayBuffer() : ArrayBuffer.isView(data) ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) : data;
+          this._port.postMessage({ data: toBase64(buffer), binary: true });
+        }).catch(() => {});
       }
-      close() {}
+      close(code, reason) {
+        if (this.readyState >= 2) return;
+        this.readyState = 2;
+        try {
+          this._port.postMessage({ close: true, code, reason });
+        } catch (_) {}
+      }
     }
     for (const [name, value] of Object.entries({ CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 })) {
-      UnavailableWebSocket[name] = value;
-      UnavailableWebSocket.prototype[name] = value;
+      TunnelWebSocket[name] = value;
+      TunnelWebSocket.prototype[name] = value;
     }
-    g.WebSocket = UnavailableWebSocket;
+    g.WebSocket = TunnelWebSocket;
+  }
+  // The keep-alive page's end: a real socket per tunnel port.
+  if (typeof window !== "undefined" && g === window && location.pathname === "/nx-keepalive.html" && chrome.runtime && chrome.runtime.onConnect) {
+    chrome.runtime.onConnect.addListener((port) => {
+      if (port.name !== WS_TUNNEL) return;
+      let socket = null;
+      port.onMessage.addListener((message) => {
+        if (!socket) {
+          try {
+            socket = new WebSocket(message.url, message.protocols);
+          } catch (_) {
+            port.postMessage({ close: true, code: 1006, reason: "", clean: false });
+            return port.disconnect();
+          }
+          socket.binaryType = "arraybuffer";
+          socket.onopen = () => port.postMessage({ open: true, protocol: socket.protocol, extensions: socket.extensions });
+          socket.onmessage = (event) => port.postMessage(typeof event.data === "string" ? { data: event.data, binary: false } : { data: toBase64(event.data), binary: true });
+          socket.onclose = (event) => {
+            port.postMessage({ close: true, code: event.code, reason: event.reason, clean: event.wasClean });
+            port.disconnect();
+          };
+          return;
+        }
+        try {
+          if (message.close) socket.close(message.code, message.reason);
+          else socket.send(message.binary ? fromBase64(message.data) : message.data);
+        } catch (_) {}
+      });
+      port.onDisconnect.addListener(() => socket && socket.close());
+    });
   }
 
   // Chrome keeps the background alive while extension pages use it. WebKit unloads it after 30 idle
@@ -571,4 +652,144 @@
   });
   const settings = () => new Proxy({}, { get: (cache, key) => (cache[key] = cache[key] || setting()) });
   define(chrome, "privacy", { services: settings(), network: settings(), websites: settings() });
+
+  // Namespaces WebKit lacks, for extensions whose manifest asks for them: Chrome has one only with its permission,
+  // so feature checks elsewhere keep their fallback, and a background that wires one up at startup keeps running.
+  // Reads come back empty; changes this browser can't make fail with an error instead of pretending they worked.
+  const asked = new Set([].concat(manifest.permissions || [], manifest.optional_permissions || []));
+  const api = (permission, name, value) => asked.has(permission) && define(chrome, name, value);
+  const empty = (value) => method(() => (Array.isArray(value) ? [] : value && typeof value === "object" ? { ...value } : value));
+  const events = (...keys) => Object.fromEntries(keys.map((key) => [key, event()]));
+  const fails = (namespace, ...keys) => Object.fromEntries(keys.map((key) => [key, unsupported(`chrome.${namespace}.${key}`)]));
+
+  // Saved by the app, where the browser's own downloads go; see `NxExtDelegate`'s native messaging.
+  const app = (message) =>
+    chrome.runtime.sendNativeMessage("nxbrowser", message).then((reply) => {
+      if (!reply || reply.error) throw new Error((reply && reply.error) || "NxBrowser did not answer");
+      return reply;
+    });
+  api("downloads", "downloads", {
+    download: method(async (options) => {
+      let url = String((options && options.url) || "");
+      // A blob URL only resolves in the context that made it, so its bytes travel instead.
+      if (/^blob:/i.test(url)) {
+        const blob = await (await fetch(url)).blob();
+        url = `data:${blob.type || "application/octet-stream"};base64,${toBase64(await blob.arrayBuffer())}`;
+      }
+      return (await app({ download: { url, filename: (options && options.filename) || "" } })).id;
+    }),
+    search: empty([]),
+    erase: empty([]),
+    setShelfEnabled: empty(undefined),
+    setUiOptions: empty(undefined),
+    showDefaultFolder: empty(undefined),
+    ...fails("downloads", "cancel", "pause", "resume", "open", "show", "removeFile", "acceptDanger", "getFileIcon"),
+    ...events("onCreated", "onErased", "onChanged", "onDeterminingFilename"),
+    State: names,
+    InterruptReason: names,
+    DangerType: names,
+    FilenameConflictAction: names,
+  });
+
+  const root = () => ({
+    id: "0",
+    title: "",
+    children: [
+      { id: "1", parentId: "0", index: 0, title: "Bookmarks bar", children: [] },
+      { id: "2", parentId: "0", index: 1, title: "Other bookmarks", children: [] },
+    ],
+  });
+  const bookmark = (id) => {
+    const node = [root(), ...root().children].find((candidate) => candidate.id === String(id));
+    if (!node) throw new Error("Can't find bookmark for id.");
+    return node;
+  };
+  api("bookmarks", "bookmarks", {
+    getTree: method(() => [root()]),
+    getSubTree: method((id) => [bookmark(id)]),
+    getChildren: method((id) => bookmark(id).children.map(({ children, ...node }) => node)),
+    get: method((ids) => [].concat(ids).map((id) => ({ ...bookmark(id), children: undefined }))),
+    getRecent: empty([]),
+    search: empty([]),
+    ...fails("bookmarks", "create", "move", "update", "remove", "removeTree"),
+    ...events("onCreated", "onRemoved", "onChanged", "onMoved", "onChildrenReordered", "onImportBegan", "onImportEnded"),
+  });
+  api("history", "history", {
+    search: empty([]),
+    getVisits: empty([]),
+    ...fails("history", "addUrl", "deleteUrl", "deleteRange", "deleteAll"),
+    ...events("onVisited", "onVisitRemoved"),
+    TransitionType: names,
+  });
+  api("topSites", "topSites", { get: empty([]) });
+  api("sessions", "sessions", { getRecentlyClosed: empty([]), getDevices: empty([]), ...fails("sessions", "restore"), ...events("onChanged"), MAX_SESSION_RESULTS: 25 });
+  api("readingList", "readingList", { query: empty([]), ...fails("readingList", "addEntry", "removeEntry", "updateEntry"), ...events("onEntryAdded", "onEntryRemoved", "onEntryUpdated") });
+
+  // Spoken by the page's speech synthesis; a service worker has none.
+  const speech = g.speechSynthesis;
+  api("tts", "tts", {
+    speak: method((text, options = {}) => {
+      if (!speech) throw new Error("chrome.tts.speak is not supported in a service worker in NxBrowser");
+      if (!options.enqueue) speech.cancel();
+      const utterance = new SpeechSynthesisUtterance(text);
+      for (const key of ["lang", "rate", "pitch", "volume"]) if (options[key] !== undefined) utterance[key] = options[key];
+      const voice = options.voiceName && speech.getVoices().find((candidate) => candidate.name === options.voiceName);
+      if (voice) utterance.voice = voice;
+      if (typeof options.onEvent === "function") {
+        for (const type of ["start", "end", "error", "pause", "resume"]) utterance.addEventListener(type, (e) => options.onEvent({ type, charIndex: e.charIndex }));
+        utterance.addEventListener("boundary", (e) => options.onEvent({ type: "word", charIndex: e.charIndex }));
+      }
+      speech.speak(utterance);
+    }),
+    stop: method(() => speech && speech.cancel()),
+    pause: method(() => speech && speech.pause()),
+    resume: method(() => speech && speech.resume()),
+    isSpeaking: method(() => !!(speech && speech.speaking)),
+    getVoices: method(() => (speech ? speech.getVoices().map((voice) => ({ voiceName: voice.name, lang: voice.lang, remote: !voice.localService })) : [])),
+    ...events("onVoicesChanged"),
+    EventType: names,
+    VoiceGender: names,
+  });
+  api("ttsEngine", "ttsEngine", { updateVoices: empty(undefined), sendTtsEvent: empty(undefined), ...events("onSpeak", "onStop", "onPause", "onResume") });
+
+  api("browsingData", "browsingData", {
+    settings: empty({ options: { since: 0 }, dataToRemove: {}, dataRemovalPermitted: {} }),
+    ...fails("browsingData", ...["", "Appcache", "Cache", "CacheStorage", "Cookies", "Downloads", "FileSystems", "FormData", "History", "IndexedDB", "LocalStorage", "Passwords", "PluginData", "ServiceWorkers", "WebSQL"].map((kind) => `remove${kind}`)),
+  });
+  const contentSetting = () => ({ get: empty({ setting: "allow" }), set: unsupported("chrome.contentSettings.set"), clear: empty(undefined), getResourceIdentifiers: empty([]) });
+  const contentTypes = ["automaticDownloads", "autoVerify", "camera", "clipboard", "cookies", "fullscreen", "images", "javascript", "location", "microphone", "mouselock", "notifications", "plugins", "popups", "sound", "unsandboxedPlugins"];
+  api("contentSettings", "contentSettings", Object.fromEntries(contentTypes.map((type) => [type, contentSetting()])));
+  const fixed = (pixelSize) => empty({ pixelSize, levelOfControl: "not_controllable" });
+  api("fontSettings", "fontSettings", {
+    getFontList: empty([]),
+    getFont: empty({ fontId: "", levelOfControl: "not_controllable" }),
+    getDefaultFontSize: fixed(16),
+    getDefaultFixedFontSize: fixed(13),
+    getMinimumFontSize: fixed(0),
+    ...fails("fontSettings", "setFont", "setDefaultFontSize", "setDefaultFixedFontSize", "setMinimumFontSize"),
+    ...Object.fromEntries(["clearFont", "clearDefaultFontSize", "clearDefaultFixedFontSize", "clearMinimumFontSize"].map((key) => [key, empty(undefined)])),
+    ...events("onFontChanged", "onDefaultFontSizeChanged", "onDefaultFixedFontSizeChanged", "onMinimumFontSizeChanged"),
+    GenericFamily: names,
+    ScriptCode: names,
+    LevelOfControl: names,
+  });
+  // A proxy or VPN extension must not believe its proxy is on, so setting one fails.
+  api("proxy", "proxy", {
+    settings: { get: empty({ value: { mode: "system" }, levelOfControl: "not_controllable" }), set: unsupported("chrome.proxy.settings.set"), clear: empty(undefined), onChange: event() },
+    onProxyError: event(),
+  });
+  api("power", "power", { ...fails("power", "requestKeepAwake"), releaseKeepAwake: empty(undefined), reportActivity: empty(undefined), Level: names });
+  api("search", "search", { ...fails("search", "query"), Disposition: names });
+  api("gcm", "gcm", { ...fails("gcm", "register", "send"), unregister: empty(undefined), ...events("onMessage", "onMessagesDeleted", "onSendError"), MAX_MESSAGE_SIZE: 4096 });
+  api("gcm", "instanceID", { ...fails("instanceID", "getID", "getCreationTime", "getToken"), deleteID: empty(undefined), deleteToken: empty(undefined), ...events("onTokenRefresh") });
+  api("pageCapture", "pageCapture", fails("pageCapture", "saveAsMHTML"));
+  api("tabCapture", "tabCapture", { ...fails("tabCapture", "capture", "getMediaStreamId"), getCapturedTabs: empty([]), ...events("onStatusChanged") });
+  // Chrome answers a picker the user cancelled with an empty stream id.
+  api("desktopCapture", "desktopCapture", { chooseDesktopMedia: empty(""), cancelChooseDesktopMedia: empty(undefined), DesktopCaptureSourceType: names });
+  const system = {};
+  if (asked.has("system.cpu")) system.cpu = { getInfo: method(() => ({ numOfProcessors: (g.navigator && g.navigator.hardwareConcurrency) || 1, archName: "", modelName: "", features: [], processors: [] })) };
+  if (asked.has("system.memory")) system.memory = fails("system.memory", "getInfo");
+  if (asked.has("system.storage")) system.storage = { getInfo: empty([]), ...fails("system.storage", "ejectDevice", "getAvailableCapacity"), ...events("onAttached", "onDetached") };
+  if (asked.has("system.display")) system.display = { getInfo: empty([]), getDisplayLayout: empty([]), ...events("onDisplayChanged") };
+  if (Object.keys(system).length) define(chrome, "system", system);
 })();

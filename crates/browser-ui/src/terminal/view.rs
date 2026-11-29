@@ -606,7 +606,7 @@ impl TerminalView {
                 TermSpan { x, y, text: span.text, font: span.font, color: span.color, underline: span.underline, strike: span.strike }
             })
             .collect();
-        TermPaint { font: self.font.clone(), size: f64::from(self.font_size), line_h: f64::from(cell_h), background: bg, rects, spans, images }
+        TermPaint { font: self.font.clone(), size: f64::from(self.font_size), line_h: f64::from(cell_h), rects, spans, images }
     }
 }
 

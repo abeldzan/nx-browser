@@ -44,12 +44,16 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 - [x] Tabs and the browser window exposed to extensions (`tabs`, `windows`, `activeTab`, `action` badges)
 - [x] Install from the Chrome Web Store (store page button, pasted link or id) and Load unpacked
 - [x] Popups open as a native popover under the clicked button, sized by WebKit to the page; options pages and side panels open as floating windows
-- [x] Pin extensions to the title bar
+- [x] Pin extensions to the sidebar
 - [x] Example extension
 - [x] Suspended tabs stay listed to extensions; `tabs.captureVisibleTab`; manifest `commands` shortcuts; prompted permission grants saved across launches
-- [x] Store extensions get a polyfill that defines `Symbol.dispose`/`Symbol.asyncDispose` (missing in this WebKit, needed by `using`), keeps the service worker alive while an extension page is open, and swaps `WebSocket` in service workers for one that fails at once: WebKit runs them on the main thread, where `new WebSocket()` deadlocks the extension's process (Bitwarden's login froze on it)
-- [ ] WebSockets from extension service workers (live sync such as Bitwarden's SignalR falls back to periodic sync)
-- [ ] Context menus (`chrome.contextMenus`), runtime `action.setIcon`/`setTitle`/`disable`, and `openPanelOnActionClick: false` (a side-panel button never fires `action.onClicked`)
+- [x] Store extensions get a polyfill that defines `Symbol.dispose`/`Symbol.asyncDispose` (missing in this WebKit, needed by `using`), keeps the service worker alive while an extension page is open, and moves `WebSocket` in service workers into the hidden keep-alive page: WebKit runs workers on the main thread, where their own `new WebSocket()` deadlocks the extension's process (Bitwarden's login froze on it)
+- [x] WebSockets from extension service workers, run in the hidden keep-alive page and tunnelled over a port
+- [x] Runtime `action.setIcon` and `action.disable` on the title bar buttons
+- [x] Native messaging (`runtime.sendNativeMessage`/`connectNative`) through Chrome's host manifests; `chrome.downloads.download` through the same bridge into the app
+- [x] Stubs for the Chrome namespaces WebKit lacks (bookmarks, history, sessions, tts, browsingData, proxy…), only for extensions that ask for them
+- [x] Extension new tab pages (`chrome_url_overrides.newtab`); `.crx` installs from disk under their signed id
+- [ ] Action button right-click menu (`contexts: ["action"]`), `setTitle` tooltips, and `openPanelOnActionClick: false` (a side-panel button never fires `action.onClicked`)
 
 ## Phase 5 — performance
 

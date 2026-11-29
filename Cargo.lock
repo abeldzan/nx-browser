@@ -168,6 +168,8 @@ dependencies = [
  "anyhow",
  "block2",
  "browser-engine",
+ "browser-extensions",
+ "dispatch2",
  "objc2",
  "objc2-app-kit",
  "objc2-core-foundation",

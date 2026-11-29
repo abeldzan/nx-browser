@@ -24,7 +24,8 @@ use objc2_app_kit::{
     NSFocusRingType, NSGlassEffectView, NSTextView, NSWindowOrderingMode, NSAnimationContext, NSAnimatablePropertyContainer,
     NSEventMask, NSEventType,
 };
-use objc2_foundation::{NSArray, NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSRectEdge, NSSize, NSString};
+use objc2_foundation::{NSArray, NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect, NSRectEdge, NSSize, NSString, NSValue};
+use objc2_quartz_core::{CAMediaTiming, CASpringAnimation, CATransform3D, NSValueCATransform3DAdditions};
 
 /// One piece of a popover or sheet. Sizes are points; `action`s and `field`s are the UI's ids for its handlers.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +47,8 @@ pub enum Node {
     Link { title: String, action: u32 },
     /// A borderless SF Symbol button; `on` tints it with the accent.
     Tool { symbol: &'static str, tip: &'static str, action: u32, on: bool },
+    /// A native `size` square SF Symbol button, as a sidebar's: the system's hover, press and `on` highlight.
+    SymbolButton { symbol: &'static str, tip: &'static str, action: u32, on: bool, size: f64 },
     Switch { on: bool, action: u32 },
     /// A text field showing `value` when created; edits arrive as `PopoverText`, Return runs `submit` (and so
     /// does leaving the field, when `blur`).
@@ -348,7 +351,7 @@ fn refresh(slot: &'static std::thread::LocalKey<RefCell<Option<Surface>>>, windo
         if surface.content == *content {
             return true;
         }
-        let editing = surface.fields.iter().find(|(_, field)| field.currentEditor().is_some()).map(|(id, _)| *id);
+        let editing = editing(&surface.fields);
         // Rebuilt from scratch, so scroll views would jump back to the top (a download's progress rebuilds every frame).
         let mut offsets = Vec::new();
         if let Some(old) = surface.host.root() {
@@ -394,21 +397,27 @@ fn refresh(slot: &'static std::thread::LocalKey<RefCell<Option<Surface>>>, windo
         view.layoutSubtreeIfNeeded();
         restore_offsets(&view, &mut offsets.into_iter());
         surface.content = content.clone();
-        if let Some(field) = editing.and_then(|id| surface.fields.get(&id)) {
-            focus(field);
+        if let Some((field, range)) = editing.and_then(|(id, range)| Some((surface.fields.get(&id)?, range))) {
+            focus(field, Some(range));
         }
         true
     })
 }
 
-/// Puts the caret at the end of `field`, rather than selecting all of it as AppKit does.
-fn focus(field: &NSTextField) {
+/// Puts the caret in `field` over `range`, or at the end, rather than over all of it as AppKit does.
+fn focus(field: &NSTextField, range: Option<NSRange>) {
     if let Some(window) = field.window() {
         window.makeFirstResponder(Some(field));
     }
     if let Some(editor) = field.currentEditor() {
-        editor.setSelectedRange(NSRange::new(field.stringValue().length(), 0));
+        let end = field.stringValue().length();
+        editor.setSelectedRange(range.filter(|range| range.location + range.length <= end).unwrap_or(NSRange::new(end, 0)));
     }
+}
+
+/// The field being typed in and its selection, to put back once a rebuild has moved it.
+fn editing(fields: &HashMap<u32, Retained<NSTextField>>) -> Option<(u32, NSRange)> {
+    fields.iter().find_map(|(id, field)| Some((*id, field.currentEditor()?.selectedRange())))
 }
 
 /// Shows `content` anchored to `anchor` (window coordinates, top-left origin) in `content_view`, or updates the
@@ -696,7 +705,7 @@ pub(crate) fn present_float(kind: Float, window_no: isize, parent: &NSWindow, ke
     if matches!(kind, Float::Palette | Float::Find) {
         panel.makeKeyAndOrderFront(None);
         if let Some(field) = &first {
-            focus(field);
+            focus(field, None);
         }
     }
     if kind == Float::Toast && animate {
@@ -723,7 +732,7 @@ pub(crate) fn focus_float(kind: Float, owner: isize) {
         if let Some(Surface { host: Host::Panel(panel, _, _), fields, .. }) = surface.as_ref().filter(|surface| surface.window_no == owner) {
             panel.makeKeyAndOrderFront(None);
             if let Some(field) = fields.values().next() {
-                focus(field);
+                focus(field, None);
             }
         }
     });
@@ -781,6 +790,8 @@ pub(crate) fn close_float(kind: Float, owner: Option<isize>, animate: bool) {
 
 /// Clear room around the panel's glass for its shadow to fade out in.
 const GLASS_MARGIN: f64 = 48.;
+/// How far a press may wander and still be a click rather than a drag, as the UI's tab tap slop.
+const CLICK_SLOP: f64 = 6.;
 
 /// The browser window that opened `window`, when it is the open panel: keys pressed there run that window's shortcuts.
 pub(crate) fn panel_owner(window: &NSWindow) -> Option<isize> {
@@ -832,7 +843,7 @@ pub(crate) fn embed(window_no: isize, key: &str, container: &NSView, width: f64,
     }) else {
         return Embedded::Same;
     };
-    let editing = surface.fields.iter().find(|(_, field)| field.currentEditor().is_some()).map(|(id, _)| *id);
+    let editing = editing(&surface.fields);
     let (view, _, patches) = root(mtm, content, width, !stretch, &mut surface.submits, &mut surface.fields);
     for old in container.subviews().iter() {
         old.removeFromSuperview();
@@ -848,8 +859,8 @@ pub(crate) fn embed(window_no: isize, key: &str, container: &NSView, width: f64,
     surface.width = width;
     surface.content = content.clone();
     (surface.shape, surface.patches) = (shape, patches);
-    if let Some(field) = editing.and_then(|id| surface.fields.get(&id)) {
-        focus(field);
+    if let Some((field, range)) = editing.and_then(|(id, range)| Some((surface.fields.get(&id)?, range))) {
+        focus(field, Some(range));
     }
     EMBEDS.with_borrow_mut(|embeds| embeds.insert(key.to_string(), surface));
     Embedded::Rebuilt
@@ -858,7 +869,8 @@ pub(crate) fn embed(window_no: isize, key: &str, container: &NSView, width: f64,
 /// Where embedded surface `key`'s clickable items sit in their window (top-left origin), by their action.
 pub(crate) fn embed_items(key: &str) -> Vec<(u32, LogicalRect)> {
     fn walk(view: &NSView, content: &NSView, out: &mut Vec<(u32, LogicalRect)>) {
-        if let Some(action) = view.downcast_ref::<NxPopoverItem>().and_then(|item| item.ivars().click.get()) {
+        let button = view.downcast_ref::<NSButton>().map(|button| button.tag() as u32);
+        if let Some(action) = view.downcast_ref::<NxPopoverItem>().and_then(|item| item.ivars().click.get()).or(button) {
             let rect = view.convertRect_toView(view.bounds(), Some(content));
             let top = if content.isFlipped() { rect.origin.y } else { content.bounds().size.height - rect.origin.y - rect.size.height };
             out.push((action, LogicalRect { x: rect.origin.x, y: top, width: rect.size.width, height: rect.size.height }));
@@ -882,12 +894,12 @@ pub(crate) fn unembed(key: &str) {
     EMBEDS.with_borrow_mut(|embeds| embeds.remove(key));
 }
 
-/// Puts the caret in the first text field of embedded surface `key`.
-pub(crate) fn focus_embed(key: &str) {
+/// Puts the caret in the first text field of embedded surface `key`, at the end or over all of it, `select_all`.
+pub(crate) fn focus_embed(key: &str, select_all: bool) {
     EMBEDS.with_borrow(|embeds| {
         // Not again while being typed in: the click that started the edit also refocuses the tab.
         if let Some(field) = embeds.get(key).and_then(|surface| surface.fields.values().next()).filter(|field| field.currentEditor().is_none()) {
-            focus(field);
+            focus(field, select_all.then(|| NSRange::new(0, field.stringValue().length())));
         }
     });
 }
@@ -1293,6 +1305,8 @@ struct ItemIvars {
     swaps: RefCell<Vec<(Retained<NSView>, bool)>>,
     press: Cell<Option<NSPoint>>,
     hovered: Cell<bool>,
+    /// Held down with the pointer on it: brighter, and swelled a little, as a Liquid Glass button is.
+    pressed: Cell<bool>,
     /// The corners of its hover highlight.
     radius: Cell<f64>,
     /// The `Reorder` column it can be dragged along, by list id.
@@ -1324,6 +1338,7 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.ivars().press.set(Some(event.locationInWindow()));
+            self.set_pressed(self.ivars().click.get().is_some());
         }
 
         #[unsafe(method(mouseDragged:))]
@@ -1332,36 +1347,40 @@ define_class!(
                 return;
             };
             let at = event.locationInWindow();
+            let moved = (at.x - start.x).hypot(at.y - start.y) > CLICK_SLOP;
             let stack = self.ivars().reorder.borrow().as_ref().and_then(|(_, stack)| stack.load());
             if let Some(stack) = stack {
                 self.drag_row(&stack, event, start, at);
-                return;
-            }
-            if self.ivars().drags.get().is_some() {
-                if (at.x - start.x).abs() + (at.y - start.y).abs() > 4. {
+            } else if self.ivars().drags.get().is_some() {
+                if moved {
                     self.tear_off(event);
                 }
-                return;
+            } else if moved {
+                let path = self.ivars().drag.borrow().clone();
+                if let Some(path) = path {
+                    self.ivars().press.set(None);
+                    crate::drag::drag_file(&path);
+                }
             }
-
-            let Some(path) = self.ivars().drag.borrow().clone() else {
-                return;
-            };
-            if (at.x - start.x).abs() + (at.y - start.y).abs() > 4. {
-                self.ivars().press.set(None);
-                crate::drag::drag_file(&path);
-            }
+            // Held while the pointer stays on it, as a button is, until a drag actually starts: let go on the first
+            // wobble, a shaky click on a tab (the address field) did nothing.
+            let dragging = self.ivars().press.get().is_none() || self.ivars().lifted.borrow().is_some();
+            let inside = self.mouse_inRect(self.convertPoint_fromView(at, None), self.bounds());
+            self.set_pressed(self.ivars().click.get().is_some() && inside && !dragging);
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            // Let go off the item (or after dragging it), the press is called off, as a button's is.
+            let held = self.ivars().pressed.get();
+            self.set_pressed(false);
             CLICKS.set(event.clickCount());
             if self.ivars().lifted.borrow().is_some() {
                 self.ivars().press.set(None);
                 self.settle(true);
                 return;
             }
-            if self.ivars().press.take().is_some() {
+            if self.ivars().press.take().is_some() && held {
                 if let Some(action) = self.ivars().click.get() {
                     send_for(self, EngineEvent::PopoverAction(action));
                 }
@@ -1370,11 +1389,19 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            if self.ivars().hovered.get() && self.ivars().click.get().is_some() {
-                NSColor::quaternarySystemFillColor().setFill();
-                let radius = self.ivars().radius.get();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), radius, radius).fill();
+            if self.ivars().click.get().is_none() {
+                return;
             }
+            let fill = if self.ivars().pressed.get() {
+                NSColor::tertiarySystemFillColor()
+            } else if self.ivars().hovered.get() {
+                NSColor::quaternarySystemFillColor()
+            } else {
+                return;
+            };
+            fill.setFill();
+            let radius = self.ivars().radius.get();
+            NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(self.bounds(), radius, radius).fill();
         }
     }
 );
@@ -1387,12 +1414,15 @@ impl NxPopoverItem {
             swaps: RefCell::default(),
             press: Cell::new(None),
             hovered: Cell::new(false),
+            pressed: Cell::new(false),
             radius: Cell::new(6.),
             reorder: RefCell::default(),
             lifted: RefCell::default(),
             drags: Cell::new(None),
         };
         let this: Retained<Self> = unsafe { msg_send![super(Self::alloc(mtm).set_ivars(ivars)), initWithFrame: NSRect::ZERO] };
+        // Its own layer, for the press's swell.
+        this.setWantsLayer(true);
         let options = NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect;
         let area = unsafe { NSTrackingArea::initWithRect_options_owner_userInfo(mtm.alloc(), NSRect::ZERO, options, Some(&this), None) };
         this.addTrackingArea(&area);
@@ -1413,7 +1443,7 @@ impl NxPopoverItem {
             if tears && across.abs() > 8. && across.abs() > along.abs() {
                 return self.tear_off(event);
             }
-            if along.abs() < 4. {
+            if along.abs() < CLICK_SLOP {
                 return;
             }
             let rows = stack.arrangedSubviews();
@@ -1421,6 +1451,8 @@ impl NxPopoverItem {
                 return;
             };
             let row = rows.objectAtIndex(index);
+            // Let go before the ghost is drawn from it, or the ghost would carry the pressed fill.
+            self.set_pressed(false);
             let home = row.convertRect_toView(row.bounds(), Some(&content));
             let ghost = ghost(&row, &content, home);
             row.setAlphaValue(0.);
@@ -1528,6 +1560,32 @@ impl NxPopoverItem {
         };
         report_drag(&window, event, id, Phase::Begin);
         follow_drag(window, id);
+    }
+
+    /// Shows it held down or let go: the fill brightens and it swells a few points on a spring, then settles back.
+    fn set_pressed(&self, pressed: bool) {
+        if self.ivars().pressed.replace(pressed) == pressed {
+            return;
+        }
+        self.setNeedsDisplay(true);
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        let size = self.bounds().size;
+        // A few points whatever its size: a full-width row barely grows, a small icon button grows the most.
+        let scale = if pressed { 1. + (3. / size.width.max(size.height).max(1.)).min(0.06) } else { 1. };
+        let to = scaled_about_centre(scale, size);
+        let from = unsafe { layer.presentationLayer() }.map_or_else(|| layer.transform(), |shown| shown.transform());
+        let spring = CASpringAnimation::animationWithKeyPath(Some(&NSString::from_str("transform")));
+        spring.setStiffness(380.);
+        spring.setDamping(if pressed { 22. } else { 14. });
+        unsafe {
+            spring.setFromValue(Some(&NSValue::valueWithCATransform3D(from)));
+            spring.setToValue(Some(&NSValue::valueWithCATransform3D(to)));
+        }
+        spring.setDuration(spring.settlingDuration());
+        layer.setTransform(to);
+        layer.addAnimation_forKey(&spring, Some(&NSString::from_str("press")));
     }
 
     fn set_hovered(&self, hovered: bool) {
@@ -1837,13 +1895,30 @@ impl Build<'_> {
                 Retained::into_super(Retained::into_super(button))
             }
             Node::Tool { symbol: name, tip, action, on } => {
-                let image = symbol(name, 12.).unwrap_or_else(NSImage::new);
-                let button = TARGET.with(|target| unsafe { NSButton::buttonWithImage_target_action(&image, Some(target), Some(sel!(act:)), mtm) });
-                button.setTag(*action as isize);
-                button.setBordered(false);
-                button.setToolTip(Some(&NSString::from_str(tip)));
+                // An item, not a borderless button, for the hover and press feedback the rest of the chrome has.
+                let item = self.item(Some(*action), None);
+                let view = NSImageView::new(mtm);
+                view.setImage(symbol(name, 12.).as_deref());
+                view.setContentTintColor(Some(&color(if *on { Ink::Accent } else { Ink::Secondary })));
+                view.setTranslatesAutoresizingMaskIntoConstraints(false);
+                item.addSubview(&view);
+                view.centerXAnchor().constraintEqualToAnchor(&item.centerXAnchor()).setActive(true);
+                view.centerYAnchor().constraintEqualToAnchor(&item.centerYAnchor()).setActive(true);
+                item.setToolTip(Some(&NSString::from_str(tip)));
+                fixed(&item, 22., 22.);
+                Retained::into_super(item)
+            }
+            Node::SymbolButton { symbol: name, tip, action, on, size } => {
+                let button = TARGET.with(|target| unsafe { NSButton::buttonWithImage_target_action(&symbol(name, 15.).unwrap_or_default(), Some(target), Some(sel!(act:)), mtm) });
+                button.setBezelStyle(objc2_app_kit::NSBezelStyle::AccessoryBarAction);
+                // Momentary when off, so a click that changes nothing (a menu opening) leaves no highlight behind.
+                button.setButtonType(if *on { objc2_app_kit::NSButtonType::PushOnPushOff } else { objc2_app_kit::NSButtonType::MomentaryPushIn });
+                button.setShowsBorderOnlyWhileMouseInside(!*on);
+                button.setState(if *on { NSControlStateValueOn } else { NSControlStateValueOff });
                 button.setContentTintColor(Some(&color(if *on { Ink::Accent } else { Ink::Secondary })));
-                fixed(&button, 22., 22.);
+                button.setTag(*action as isize);
+                button.setToolTip(Some(&NSString::from_str(tip)));
+                fixed(&button, *size, *size);
                 Retained::into_super(Retained::into_super(button))
             }
             Node::Switch { on, action } => {
@@ -2296,6 +2371,12 @@ fn tinted(ink: Ink, alpha: f64) -> Retained<NSColor> {
         std::ptr::NonNull::new(Retained::autorelease_ptr(resolved)).expect("a color")
     });
     unsafe { NSColor::colorWithName_dynamicProvider(None, &provider) }
+}
+
+/// A scale about the centre of a view `size` big: AppKit pins a view's layer's anchor to its corner.
+fn scaled_about_centre(scale: f64, size: NSSize) -> CATransform3D {
+    let (x, y) = (size.width / 2. * (1. - scale), size.height / 2. * (1. - scale));
+    CATransform3D { m11: scale, m12: 0., m13: 0., m14: 0., m21: 0., m22: scale, m23: 0., m24: 0., m31: 0., m32: 0., m33: 1., m34: 0., m41: x, m42: y, m43: 0., m44: 1. }
 }
 
 fn symbol(name: &str, size: f64) -> Option<Retained<NSImage>> {

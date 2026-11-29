@@ -18,10 +18,14 @@ use objc2::{define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, Mai
 use objc2_app_kit::{NSAppearance, NSDragOperation, NSPasteboard, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSEvent, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPrintInfo, NSWorkspace, NSEventMask, NSEventModifierFlags, NSEventType, NSBox, NSBoxType, NSFont, NSGlassEffectView, NSImage, NSResponder, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectView, NSView, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask};
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_security::SecTrust;
-use objc2_quartz_core::{kCAFillRuleEvenOdd, kCAGravityResizeAspectFill, CACornerMask, CAShapeLayer, CATransaction};
+use objc2_quartz_core::{
+    kCAFillModeBackwards, kCAFillModeForwards, kCAFillRuleEvenOdd, kCAGravityResizeAspectFill, kCAMediaTimingFunctionEaseOut,
+    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+    NSValueCATransform3DAdditions,
+};
 use objc2_foundation::{
     ns_string, NSArray, NSBundle, NSData, NSDate, NSDictionary, NSError, NSHTTPCookie, NSObject, NSObjectProtocol,
-    NSKeyValueObservingOptions, NSNumber, NSObjectNSKeyValueObserverRegistration, NSPoint, NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSRect, NSRunLoop, NSSize, NSString, NSURL, NSURLAuthenticationChallenge, NSURLCredential, NSURLProtectionSpace, NSURLRequest, NSURLResponse, NSURLSessionAuthChallengeDisposition, NSHTTPURLResponse, NSProgress, NSUUID,
+    NSKeyValueObservingOptions, NSNumber, NSObjectNSKeyValueObserverRegistration, NSPoint, NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSRect, NSRunLoop, NSSize, NSString, NSURL, NSURLAuthenticationChallenge, NSURLCredential, NSURLProtectionSpace, NSURLRequest, NSURLResponse, NSURLSessionAuthChallengeDisposition, NSHTTPURLResponse, NSProgress, NSUUID, NSValue,
 };
 use objc2_web_kit::{
     WKContentWorld, WKFindConfiguration, WKMediaCaptureType, WKNavigation, WKNavigationAction,
@@ -69,6 +73,8 @@ struct Download {
     tab_id: String,
     /// WebKit waits on this for the file to write to, until `save_download`.
     choose: Option<RcBlock<dyn Fn(*mut NSURL)>>,
+    /// The name an extension asked for (`downloads.download({ filename })`), over WebKit's suggestion.
+    filename: Option<String>,
 }
 
 define_class!(
@@ -92,7 +98,8 @@ define_class!(
             let asked = DOWNLOADS.with_borrow_mut(|downloads| {
                 let (id, entry) = downloads.iter_mut().find(|(_, entry)| std::ptr::eq(&*entry.download, download))?;
                 entry.choose = Some(completion_handler.copy());
-                entry.events.send(EngineEvent::Download { tab_id: entry.tab_id.clone(), url, filename: ns_string(suggested_filename), download: *id }).ok()
+                let filename = entry.filename.clone().unwrap_or_else(|| ns_string(suggested_filename));
+                entry.events.send(EngineEvent::Download { tab_id: entry.tab_id.clone(), url, filename, download: *id }).ok()
             });
             if asked.is_none() {
                 completion_handler.call((std::ptr::null_mut(),));
@@ -120,6 +127,21 @@ impl NxDownloadDelegate {
 
 fn download_progress(download: &WKDownload) -> Retained<NSProgress> {
     unsafe { msg_send![download, progress] }
+}
+
+/// Records a download WebKit started, so its file is asked for through `events`; returns its id.
+fn track_download(download: &WKDownload, events: Sender<EngineEvent>, tab_id: String, filename: Option<String>) -> u64 {
+    let id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
+    DOWNLOAD_DELEGATE.with(|delegate| unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&**delegate))) });
+    let entry = Download { download: download.retain(), events, tab_id, choose: None, filename };
+    DOWNLOADS.with_borrow_mut(|downloads| downloads.insert(id, entry));
+    id
+}
+
+/// `chrome.downloads.download`: fetches `url` with `view`'s cookies and saves it as page downloads are; `started` gets its id.
+pub(crate) fn download_for_extension(view: &WKWebView, url: &NSURL, filename: Option<String>, events: Sender<EngineEvent>, started: impl Fn(u64) + 'static) {
+    let block = RcBlock::new(move |download: NonNull<WKDownload>| started(track_download(unsafe { download.as_ref() }, events.clone(), String::new(), filename.clone())));
+    unsafe { view.startDownloadUsingRequest_completionHandler(&NSURLRequest::requestWithURL(url), &block) };
 }
 
 fn finish_download(download: &WKDownload, error: Option<String>) {
@@ -685,10 +707,7 @@ impl NxWebDelegate {
     }
 
     fn track_download(&self, download: &WKDownload) {
-        let id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
-        DOWNLOAD_DELEGATE.with(|delegate| unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&**delegate))) });
-        let entry = Download { download: download.retain(), events: self.ivars().events.borrow().clone(), tab_id: self.ivars().tab_id.clone(), choose: None };
-        DOWNLOADS.with_borrow_mut(|downloads| downloads.insert(id, entry));
+        track_download(download, self.ivars().events.borrow().clone(), self.ivars().tab_id.clone(), None);
     }
 
     fn open_popup(&self, web_view: &WKWebView, configuration: &WKWebViewConfiguration, navigation_action: &WKNavigationAction) -> Option<Retained<WKWebView>> {
@@ -962,7 +981,7 @@ impl MacEngine {
                 window.makeFirstResponder(Some(home));
                 return;
             }
-            return crate::popover::focus_embed(tab_id);
+            return crate::popover::focus_embed(tab_id, false);
         }
         let Some(live) = self.tabs.get(tab_id) else {
             return;
@@ -1152,6 +1171,93 @@ impl MacEngine {
     /// Whether tab `tab_id` has a new tab page here (rather than a page or nothing).
     pub fn has_home(&self, tab_id: &str) -> bool {
         self.homes.contains_key(tab_id)
+    }
+
+    /// Whether tab `tab_id` shows a web page here (not a new tab page or a terminal).
+    pub fn has_page(&self, tab_id: &str) -> bool {
+        !self.homes.contains_key(tab_id) && self.tabs.contains_key(tab_id)
+    }
+
+    /// Shrinks window `tab_id` (its page, and frame `frame_key` over it) a little toward `chip` and fades it out
+    /// (`into`), or the reverse; both rects in the content, top-left origin.
+    /// Core Animation moves the views' layers, so nothing lays out again in flight, as when macOS minimizes a window.
+    /// Flown in, it stays out of sight until hidden; showing it again drops that.
+    pub fn morph_window(&mut self, tab_id: &str, frame_key: &str, shell: LogicalRect, chip: LogicalRect, into: bool) {
+        let Some(content) = self.content.clone() else {
+            return;
+        };
+        let page = match self.homes.get(tab_id).filter(|home| self.owns(home)) {
+            Some(home) => Some(home.clone()),
+            None => self.tabs.get(tab_id).filter(|live| !in_fullscreen(&live.view)).map(|live| Retained::into_super(live.view.clone())),
+        };
+        let frame = self.frames.get(frame_key).map(|view| Retained::into_super(view.clone()));
+        let height = content.bounds().size.height;
+        // Centres in the content's own coordinates (bottom-left origin), where the views' frames are.
+        let centre = |rect: &LogicalRect| (rect.x + rect.width / 2., height - rect.y - rect.height / 2.);
+        let (from, to) = (centre(&shell), centre(&chip));
+        let scale = MORPH_SCALE;
+        // Only a nudge toward the shelf, so it reads as going there without flying across the stage.
+        let to = (from.0 + (to.0 - from.0) * MORPH_DRIFT, from.1 + (to.1 - from.1) * MORPH_DRIFT);
+        for view in [page, frame].into_iter().flatten() {
+            let Some(layer) = view.layer() else {
+                continue;
+            };
+            // The layer turns about its anchor: shrink about the shell's centre, then carry that onto the chip's.
+            let (origin, size, anchor) = (view.frame().origin, view.frame().size, layer.anchorPoint());
+            let pivot = (origin.x + anchor.x * size.width, origin.y + anchor.y * size.height);
+            let moved = CATransform3D {
+                m11: scale, m12: 0., m13: 0., m14: 0.,
+                m21: 0., m22: scale, m23: 0., m24: 0.,
+                m31: 0., m32: 0., m33: 1., m34: 0.,
+                m41: (1. - scale) * (from.0 - pivot.0) + (to.0 - from.0),
+                m42: (1. - scale) * (from.1 - pivot.1) + (to.1 - from.1),
+                m43: 0., m44: 1.,
+            };
+            let rest = CATransform3D { m11: 1., m22: 1., m41: 0., m42: 0., ..moved };
+            let (start, end) = if into { (rest, moved) } else { (moved, rest) };
+            let duration = if into { MORPH_IN } else { MORPH_OUT };
+            let ease = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+            let fly = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform")));
+            fly.setDuration(duration);
+            fly.setTimingFunction(Some(&ease));
+            let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+            fade.setDuration(duration);
+            fade.setTimingFunction(Some(&ease));
+            let full = NSNumber::new_f32(layer.opacity());
+            let none = NSNumber::new_f32(0.);
+            unsafe {
+                fly.setFromValue(Some(&NSValue::valueWithCATransform3D(start)));
+                fly.setToValue(Some(&NSValue::valueWithCATransform3D(end)));
+                fade.setFromValue(Some(if into { &full } else { &none }));
+                fade.setToValue(Some(if into { &none } else { &full }));
+            }
+            for animation in [&*fly, &**fade] {
+                if into {
+                    animation.setFillMode(unsafe { kCAFillModeForwards });
+                    animation.setRemovedOnCompletion(false);
+                } else {
+                    animation.setFillMode(unsafe { kCAFillModeBackwards });
+                }
+            }
+            layer.addAnimation_forKey(&fly, Some(ns_string!("morph")));
+            layer.addAnimation_forKey(&fade, Some(ns_string!("morph-fade")));
+        }
+    }
+
+    /// How far down tab `tab_id`'s page its title strip covers it, as Safari's toolbar does: the page lays out below
+    /// it and scrolls up under it. 0 when the page starts below the strip. A new tab page leaves room for it itself.
+    pub fn set_page_top(&mut self, tab_id: &str, top: f64) {
+        if let Some(home) = self.homes.get(tab_id).filter(|home| self.owns(home)) {
+            round_corners(home, top > 0.);
+            return;
+        }
+        let Some(live) = self.tabs.get(tab_id).filter(|live| !in_fullscreen(&live.view)) else {
+            return;
+        };
+        if unsafe { live.view.obscuredContentInsets() }.top != top {
+            unsafe { live.view.setObscuredContentInsets(objc2_foundation::NSEdgeInsets { top, left: 0., bottom: 0., right: 0. }) };
+        }
+        round_corners(&live.view, top > 0.);
     }
 
     /// Opens WebKit's native Web Inspector for the tab (private `_inspector`; needs developer extras on).
@@ -1562,12 +1668,12 @@ impl MacEngine {
 
     /// Puts the caret in window frame `key`'s text field (its address bar), all of it selected.
     pub fn focus_frame_field(&self, key: &str) {
-        crate::popover::focus_embed(&self.frame_key(key));
+        crate::popover::focus_embed(&self.frame_key(key), true);
     }
 
     /// Puts the caret in native chrome `key`'s text field (a space being renamed).
     pub fn focus_bar_field(&self, key: &str) {
-        crate::popover::focus_embed(&self.bar_key(key));
+        crate::popover::focus_embed(&self.bar_key(key), false);
     }
 
     /// How many clicks the last press released on a native item made: 2 for a double-click.
@@ -1581,7 +1687,7 @@ impl MacEngine {
 
     /// Shows `content` as tab `tab_id`'s new tab page, laid out `width` wide on `background` (sRGB with alpha);
     /// it goes where `place_tab` puts the tab, like a page.
-    pub fn set_home(&mut self, tab_id: &str, width: f64, background: [f64; 4], content: &crate::Node) {
+    pub fn set_home(&mut self, tab_id: &str, width: f64, content: &crate::Node) {
         let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
@@ -1590,8 +1696,16 @@ impl MacEngine {
             None => {
                 let container = NSView::new(mtm);
                 container.setWantsLayer(true);
-                round_bottom_corners(&container);
+                round_corners(&container, false);
                 container.setHidden(true);
+                // The title strips' material, as terminals have, under a view the page's controls fill.
+                let material = NSVisualEffectView::new(mtm);
+                material.setMaterial(NSVisualEffectMaterial::Sidebar);
+                material.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                for child in [Retained::into_super(material), NSView::new(mtm)] {
+                    child.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+                    container.addSubview(&child);
+                }
                 self.homes.insert(tab_id.to_string(), container.clone());
                 if let Some(Some(frame)) = self.home_frames.get(tab_id).copied() {
                     self.show_home(&container, frame);
@@ -1599,11 +1713,9 @@ impl MacEngine {
                 container
             }
         };
-        if let Some(layer) = container.layer() {
-            let [r, g, b, a] = background;
-            layer.setBackgroundColor(Some(&CGColor::new_srgb(r, g, b, a)));
+        if let Some(page) = container.subviews().lastObject() {
+            crate::popover::embed(self.window_no, tab_id, &page, width, true, content);
         }
-        crate::popover::embed(self.window_no, tab_id, &container, width, true, content);
     }
 
     /// Shows `screen` as terminal tab `tab_id`'s page; it goes where `place_tab` puts the tab, like a new tab page.
@@ -1616,7 +1728,7 @@ impl MacEngine {
         if !self.owns(&view) {
             view.removeFromSuperview();
         }
-        round_bottom_corners(&view);
+        round_corners(&view, false);
         view.setHidden(true);
         self.homes.insert(tab_id.to_string(), view.clone());
         if let Some(Some(frame)) = self.home_frames.get(tab_id).copied() {
@@ -1643,7 +1755,7 @@ impl MacEngine {
 
     /// Puts the caret in tab `tab_id`'s new tab page search field.
     pub fn focus_home(&self, tab_id: &str) {
-        crate::popover::focus_embed(tab_id);
+        crate::popover::focus_embed(tab_id, false);
     }
 
     /// Where native text field `field` sits in the window (top-left origin), for a list to hang from it.
@@ -1651,15 +1763,18 @@ impl MacEngine {
         crate::popover::field_frame(field)
     }
 
-    fn show_home(&self, container: &NSView, frame: NSRect) {
+    fn show_home(&mut self, container: &NSView, frame: NSRect) {
         if container.frame() != frame {
             container.setFrame(frame);
         }
         if container.isHidden() {
             container.setHidden(false);
+            unmorph(container);
         }
         if unsafe { container.superview() }.is_none() {
             self.insert_below_chrome(container);
+            // Inserted over every window's frame: `stack_tabs` puts it back under its own.
+            self.stacked.clear();
         }
     }
 
@@ -1753,7 +1868,7 @@ impl MacEngine {
             }
         }
         let fit = frame.width <= 0.;
-        // A sized bar stretches to its frame, so moving or resizing it (a dragged card, the dock opening) rebuilds nothing.
+        // A sized bar stretches to its frame, so moving or resizing it (a dragged card) rebuilds nothing.
         let embedded = crate::popover::embed(self.window_no, &self.bar_key(key), &holder, frame.width.max(0.), !fit, content);
         if let (crate::popover::Embedded::Rebuilt, false, Some(inner)) = (embedded, fit, holder.subviews().firstObject()) {
             // Spacers fill the bar's height too (a dragged card centres its content), but content of a set height keeps it.
@@ -1821,6 +1936,51 @@ impl MacEngine {
         if let Some((placed, _)) = self.bars.get(key).filter(|(placed, _)| placed.alphaValue() != alpha) {
             placed.setAlphaValue(alpha);
         }
+    }
+
+    /// Whether native chrome `key` is up.
+    pub fn has_bar(&self, key: &str) -> bool {
+        self.bars.contains_key(key)
+    }
+
+    /// Shows or hides native chrome `key` on a spring, growing out of its bottom centre (or shrinking back into it)
+    /// as it fades, as a panel opening from a control does. Hidden, it stays clear until shown again.
+    pub fn pop_bar(&self, key: &str, shown: bool) {
+        let Some((placed, _)) = self.bars.get(key) else {
+            return;
+        };
+        let Some(layer) = placed.layer() else {
+            return;
+        };
+        let frame = placed.frame();
+        // Its foot's centre, in the content's own coordinates (bottom-left origin), where its frame is.
+        let hidden = scaled_about(POP_SCALE, (frame.origin.x + frame.size.width / 2., frame.origin.y), placed, &layer);
+        let rest = scaled_about(1., (0., 0.), placed, &layer);
+        let (to, opacity) = if shown { (rest, 1.) } else { (hidden, 0.) };
+        // Turned around mid-flight, it goes on from where it is; shown from rest, it starts small and clear.
+        let flying = unsafe { layer.animationForKey(ns_string!("pop")) }.is_some();
+        let (from, from_opacity) = match unsafe { layer.presentationLayer() }.filter(|_| flying) {
+            Some(shown) => (shown.transform(), f64::from(shown.opacity())),
+            None if shown => (hidden, 0.),
+            None => (layer.transform(), f64::from(layer.opacity())),
+        };
+        layer.setTransform(to);
+        placed.setAlphaValue(opacity);
+        let grow = CASpringAnimation::animationWithKeyPath(Some(ns_string!("transform")));
+        grow.setStiffness(if shown { 320. } else { 420. });
+        grow.setDamping(if shown { 22. } else { 34. });
+        grow.setDuration(grow.settlingDuration());
+        let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+        fade.setDuration(if shown { 0.16 } else { 0.14 });
+        fade.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut })));
+        unsafe {
+            grow.setFromValue(Some(&NSValue::valueWithCATransform3D(from)));
+            grow.setToValue(Some(&NSValue::valueWithCATransform3D(to)));
+            fade.setFromValue(Some(&NSNumber::new_f64(from_opacity)));
+            fade.setToValue(Some(&NSNumber::new_f64(opacity)));
+        }
+        layer.addAnimation_forKey(&grow, Some(ns_string!("pop")));
+        layer.addAnimation_forKey(&fade, Some(ns_string!("pop-fade")));
     }
 
     /// Drops the native chrome not named in `keep`.
@@ -2071,13 +2231,14 @@ impl WebEngine for MacEngine {
         let inserted = unsafe {
             if live.view.isHidden() {
                 live.view.setHidden(false);
+                unmorph(&live.view);
             }
             if live.view.frame() != frame {
                 live.view.setFrame(frame);
             }
             let detached = live.view.superview().is_none();
             if detached {
-                round_bottom_corners(&live.view);
+                round_corners(&live.view, false);
                 self.insert_below_chrome(&live.view);
             }
             detached
@@ -2545,22 +2706,60 @@ fn unify_data_root(webkit: &std::path::Path) -> std::io::Result<()> {
 /// The window's corner radius less the page inset in browser-ui, so the page's corners follow the window's.
 const PAGE_RADIUS: f64 = 15.0;
 
-/// Rounds a page's bottom corners; the top ones meet the title bar and stay square.
-fn round_bottom_corners(view: &NSView) {
+/// Rounds a page's bottom corners, and its top ones too when it reaches up under the title strip (`all`); otherwise
+/// they meet the strip and stay square.
+fn round_corners(view: &NSView, all: bool) {
     view.setWantsLayer(true);
     let Some(layer) = view.layer() else {
         return;
     };
     // In a flipped layer (WKWebView draws top-down) the bottom is max Y.
-    let bottom = if layer.contentsAreFlipped() {
-        CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner
+    let (bottom, top) = if layer.contentsAreFlipped() {
+        (CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner, CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner)
     } else {
-        CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner
+        (CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner, CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner)
     };
+    let corners = if all { bottom | top } else { bottom };
+    // Runs every frame for every page; most frames change nothing.
+    if layer.maskedCorners() == corners && layer.masksToBounds() {
+        return;
+    }
     layer.setCornerRadius(PAGE_RADIUS);
-    layer.setMaskedCorners(bottom);
+    layer.setMaskedCorners(corners);
     layer.setMasksToBounds(true);
 }
+
+/// Drops what `MacEngine::morph_window` left on `view`'s layer: a window flown into the shelf is shown again.
+fn unmorph(view: &NSView) {
+    if let Some(layer) = view.layer() {
+        layer.removeAnimationForKey(ns_string!("morph"));
+        layer.removeAnimationForKey(ns_string!("morph-fade"));
+    }
+}
+
+/// How small a popped bar is when hidden.
+const POP_SCALE: f64 = 0.82;
+
+/// A scale of `view`'s `layer` about `point` (in its superview's coordinates): the layer turns about its anchor.
+fn scaled_about(scale: f64, point: (f64, f64), view: &NSView, layer: &CALayer) -> CATransform3D {
+    let (frame, anchor) = (view.frame(), layer.anchorPoint());
+    let pivot = (frame.origin.x + anchor.x * frame.size.width, frame.origin.y + anchor.y * frame.size.height);
+    CATransform3D {
+        m11: scale, m12: 0., m13: 0., m14: 0.,
+        m21: 0., m22: scale, m23: 0., m24: 0.,
+        m31: 0., m32: 0., m33: 1., m34: 0.,
+        m41: (1. - scale) * (point.0 - pivot.0),
+        m42: (1. - scale) * (point.1 - pivot.1),
+        m43: 0., m44: 1.,
+    }
+}
+
+/// How long a window takes to fly into the shelf, in seconds.
+const MORPH_IN: f64 = 0.2;
+const MORPH_OUT: f64 = 0.22;
+/// How small a minimized window gets as it fades, and how far of the way toward the shelf it drifts.
+const MORPH_SCALE: f64 = 0.92;
+const MORPH_DRIFT: f64 = 0.06;
 
 /// While WebKit runs element fullscreen it owns the view (in its own window); our layout must not move, hide or reparent it.
 fn in_fullscreen(view: &WKWebView) -> bool {

@@ -18,6 +18,8 @@ pub(crate) enum NativeInput {
 pub(crate) enum DragItem {
     Tab(String),
     Space(String),
+    /// The minimized windows' shelf, moved along the stage's foot.
+    Shelf,
 }
 
 /// The title strip's glass capsules: 22pt controls 2pt in, so 26pt tall and fully round.
@@ -44,12 +46,36 @@ fn group(controls: Vec<Node>) -> Node {
     Node::Glass { radius: CAPSULE_R, child: Box::new(Node::Column { gap: 0., pad: (2., 2.), children: vec![Node::Row { gap: 2., children: controls }] }) }
 }
 
-/// A title strip button, as the dock's: its symbol in the label colour (the accent while `on`) on a round
+/// A title strip button: its symbol in the label colour (the accent while `on`) on a round
 /// highlight that shows under the pointer, concentric with the 26pt capsule it sits 2pt into.
 fn strip_tool(action: u32, symbol: &'static str, tip: &'static str, on: bool) -> Node {
     let glyph = Node::Glyph { name: symbol, size: 13., ink: if on { Ink::Accent } else { Ink::Primary } };
     let item = Node::Item { height: CAPSULE_R * 2. - 4., click: Some(action), drag: None, children: vec![Node::Center(Box::new(glyph))] };
     Node::Tip { tip: tip.into(), child: Box::new(Node::Width(28., Box::new(Node::Round { radius: PILL_R, tint: None, child: Box::new(item) }))) }
+}
+
+/// The field renaming `session`: what it holds is saved on Return or once it loses focus.
+fn space_name_field(pop: &mut Pop, session: &browser_core::Session) -> Node {
+    let id = session.id.clone();
+    let rename = pop.act(move |this| {
+        if this.space_rename.take().is_some() {
+            let name = this.typed(SPACE_NAME);
+            this.with_model(|model| {
+                let _ = model.rename_session(&id, &name);
+            });
+            this.notify();
+        }
+    });
+    Node::Field { field: SPACE_NAME, value: Initial(session.name.clone()), placeholder: String::new(), submit: rename, secure: false, blur: true }
+}
+
+/// A space's mark on its rail tile: the number of a default "Space 3", else its name's first letter (or emoji).
+fn space_mark(name: &str) -> String {
+    let name = name.trim();
+    match name.strip_prefix("Space ") {
+        Some(number) if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) => number.to_string(),
+        _ => name.chars().next().map_or_else(|| "S".to_string(), |first| first.to_uppercase().to_string()),
+    }
 }
 
 /// What a native reorder list holds, in its order: a window's tabs ("" for a gap a drag opened), or spaces.
@@ -102,6 +128,7 @@ impl BrowserWindow {
                 load,
                 alpha: f64::from(alpha),
                 active: tab.active,
+                over_page: self.page_under_strip(&tab.id),
             };
             let mut pills = Vec::new();
             let strip = match self.chrome.get(&tab.id).and_then(|chrome| chrome.panel.clone()) {
@@ -396,7 +423,8 @@ impl BrowserWindow {
         children
     }
 
-    /// Bookmark and screenshot (and Keep as Window for a peek), then minimize, maximize and close.
+    /// Add to NxBrowser on a store listing, bookmark and screenshot (and Keep as Window for a peek), then minimize,
+    /// maximize and close.
     fn window_tools(&self, tab_id: &str, pop: &mut Pop) -> (Vec<Node>, Vec<Node>) {
         let maximized = self.chrome.get(tab_id).is_some_and(|chrome| chrome.maximized);
         let peek = self.chrome.get(tab_id).is_some_and(|chrome| chrome.peek);
@@ -406,6 +434,10 @@ impl BrowserWindow {
         };
         let id = tab_id.to_string();
         let mut tools = Vec::new();
+        // On a Chrome Web Store listing; a torn-off window has it in its title bar.
+        if self.model.detached.is_none() && self.active_tab_id().as_deref() == Some(tab_id) && self.store_page_id().is_some() {
+            tools.push(strip_tool(self.add_from_store(pop), "puzzlepiece.extension", "Add to NxBrowser", true));
+        }
         let mut tool = |symbol: &'static str, tip: &'static str, on: bool, run: crate::settings::MenuAction| tools.push(strip_tool(pop.act(run), symbol, tip, on));
         if peek {
             let keep = id.clone();
@@ -454,7 +486,8 @@ impl BrowserWindow {
         Node::Column { gap: 0., pad: (10., 2.), children: vec![row] }
     }
 
-    /// The title bar's centre: this space's chips on glass, or a torn-off window's own tabs.
+    /// A torn-off window's title bar centre: its space's chip on glass, or its own tabs. The main window's spaces are
+    /// in its rail.
     pub(crate) fn sync_spaces(&mut self, pop: &mut Pop, bars: &mut Vec<&'static str>, tabs: &[browser_core::Tab]) {
         let width = f64::from(self.viewport().width);
         let content = if self.tab_window {
@@ -481,8 +514,10 @@ impl BrowserWindow {
                 }
             }
             return;
+        } else if self.model.detached.is_some() {
+            self.space_chips_row(pop)
         } else {
-            self.space_chips_row(pop, tabs)
+            return;
         };
         let switches = content.1;
         self.place_spaces(&content.0, width, true, bars);
@@ -496,114 +531,144 @@ impl BrowserWindow {
         }
     }
 
-    /// Puts `content` at the dock's left end in the main window, or centred in a torn-off window's title bar, from
-    /// the width it took last time: on a glass capsule, or (`glass` off) bare, the title bar's full height.
+    /// Puts `content` centred in a torn-off window's title bar, from the width it took last time: on a glass capsule,
+    /// or (`glass` off) bare, the title bar's full height.
     fn place_spaces(&mut self, content: &Node, width: f64, glass: bool, bars: &mut Vec<&'static str>) {
         let height = if glass { SPACES_H } else { f64::from(self.titlebar_h()) };
-        let (right, top) = match self.dock_at() {
-            Some((right, top, _)) => (right - self.toolbar_w - crate::window::DOCK_GAP, top),
-            None => ((width + self.spaces_w) / 2., (f64::from(self.titlebar_h()) - height) / 2.),
-        };
+        let (right, top) = ((width + self.spaces_w) / 2., (f64::from(self.titlebar_h()) - height) / 2.);
         self.spaces_w = self.engine.set_bar("spaces", LogicalRect { x: right, y: top, width: 0., height }, glass.then_some(SPACES_H / 2.), content);
         bars.push("spaces");
     }
 
-    /// The space chips (with the field renaming one), a new space button, and each chip's switch action.
-    fn space_chips_row(&mut self, pop: &mut Pop, tabs: &[browser_core::Tab]) -> (Node, Vec<(u32, String)>) {
-        let sessions = {
-            let model = self.model.lock();
-            let (spaces, windows) = (&model.settings.detached_spaces, &model.settings.detached_windows);
-            let shown = |session: &&browser_core::Session| match &self.model.detached {
-                Some(own) => session.id == *own,
-                None => !spaces.contains(&session.id) && !windows.contains(&session.id),
-            };
-            model.profile_sessions().into_iter().filter(shown).cloned().collect::<Vec<_>>()
+    /// The spaces this window shows: its own when torn off, else the profile's that are not torn off.
+    fn shown_spaces(&self) -> Vec<browser_core::Session> {
+        let model = self.model.lock();
+        let (spaces, windows) = (&model.settings.detached_spaces, &model.settings.detached_windows);
+        let shown = |session: &&browser_core::Session| match &self.model.detached {
+            Some(own) => session.id == *own,
+            None => !spaces.contains(&session.id) && !windows.contains(&session.id),
         };
+        model.profile_sessions().into_iter().filter(shown).cloned().collect()
+    }
+
+    /// Switches to space `id`; a double-click (the first click already switched) renames it instead.
+    fn space_switch(&self, pop: &mut Pop, id: String) -> u32 {
+        pop.act(move |this| {
+            if this.engine.last_clicks() == 2 {
+                this.rename_space(&id);
+                return;
+            }
+            this.with_model(|model| {
+                let _ = model.switch_session(&id);
+            });
+            this.refresh_url();
+        })
+    }
+
+    /// Opens the field renaming space `id`.
+    fn rename_space(&mut self, id: &str) {
+        let name = self.model.lock().sessions.iter().find(|session| session.id == id).map(|session| session.name.clone()).unwrap_or_default();
+        self.popover_texts.insert(SPACE_NAME, name);
+        self.space_rename = Some(id.to_string());
+        self.space_caret = true;
+        self.notify();
+    }
+
+    /// A torn-off space's own chip (the field while renaming it), and its switch action.
+    fn space_chips_row(&mut self, pop: &mut Pop) -> (Node, Vec<(u32, String)>) {
+        let sessions = self.shown_spaces();
         let active = self.model.lock().active_session_id.clone();
         let all_tabs = self.model.lock().tabs.clone();
-        let closable = sessions.len() > 1;
-        let tears = closable || (self.model.detached.is_some() && !self.tab_window);
         let mut chips = Vec::new();
         let mut switches = Vec::new();
-        let list = pop.act(|_| {});
-        self.reorder_lists.push((list, ReorderList::Spaces(sessions.iter().map(|session| session.id.clone()).collect())));
         for session in &sessions {
             let id = session.id.clone();
             if self.space_rename.as_deref() == Some(id.as_str()) {
-                let rename = pop.act({
-                    let id = id.clone();
-                    move |this| {
-                        if this.space_rename.take().is_some() {
-                            let name = this.typed(SPACE_NAME);
-                            this.with_model(|model| {
-                                let _ = model.rename_session(&id, &name);
-                            });
-                            this.notify();
-                        }
-                    }
-                });
-                let field = Node::Field { field: SPACE_NAME, value: Initial(session.name.clone()), placeholder: String::new(), submit: rename, secure: false, blur: true };
-                chips.push(Node::Width(110., Box::new(field)));
+                chips.push(Node::Width(110., Box::new(space_name_field(pop, session))));
                 continue;
             }
-            let switch = pop.act({
-                let id = id.clone();
-                move |this| {
-                    // A double-click renames it; the first click already switched to it.
-                    if this.engine.last_clicks() == 2 {
-                        let name = this.model.lock().sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_default();
-                        this.popover_texts.insert(SPACE_NAME, name);
-                        this.space_rename = Some(id.clone());
-                        this.space_caret = true;
-                        this.notify();
-                        return;
-                    }
-                    this.with_model(|model| {
-                        let _ = model.switch_session(&id);
-                    });
-                    this.refresh_url();
-                }
-            });
+            let switch = self.space_switch(pop, id.clone());
             switches.push((switch, id.clone()));
             let icons = all_tabs.iter().filter(|tab| tab.session_id == id).take(3).map(|tab| site_image(&tab.url, 14.)).collect::<Vec<_>>();
-            let mut children = vec![Node::Row { gap: -5., children: icons }, text(session.name.clone(), 12., Weight::Regular, if id == active { Ink::Primary } else { Ink::Secondary })];
+            let children = vec![Node::Row { gap: -5., children: icons }, text(session.name.clone(), 12., Weight::Regular, if id == active { Ink::Primary } else { Ink::Secondary })];
+            let chip = Node::Item { height: 22., click: Some(switch), drag: None, children };
+            let chip = Node::Round { radius: PILL_R, tint: (id == active).then_some(Ink::Secondary), child: Box::new(chip) };
+            // Dragged onto the main window's rail, a torn-off space goes back.
+            let drag = pop.act(|_| {});
+            self.drag_items.push((drag, DragItem::Space(id)));
+            chips.push(Node::Drag { id: drag, child: Box::new(chip) });
+        }
+        (Node::Column { gap: 0., pad: (4., 2.), children: vec![Node::Row { gap: 4., children: chips }] }, switches)
+    }
+
+    /// The main window's spaces down its rail, as Arc's and Zen's sidebars keep theirs: a `size` tile each, marked
+    /// with its number or initial and named on hover, then a new space button; and each tile's switch action.
+    pub(crate) fn space_tiles(&mut self, pop: &mut Pop, size: f64) -> (Node, Vec<(u32, String)>) {
+        let sessions = self.shown_spaces();
+        let active = self.model.lock().active_session_id.clone();
+        let closable = sessions.len() > 1;
+        let list = pop.act(|_| {});
+        self.reorder_lists.push((list, ReorderList::Spaces(sessions.iter().map(|session| session.id.clone()).collect())));
+        let mut switches = Vec::new();
+        let mut tiles = Vec::new();
+        for session in &sessions {
+            let (id, on) = (session.id.clone(), session.id == active);
+            let switch = self.space_switch(pop, id.clone());
+            switches.push((switch, id.clone()));
+            let menu = pop.act({
+                let id = id.clone();
+                move |this| {
+                    let (rename, close) = (id.clone(), id.clone());
+                    let rows = vec![
+                        crate::settings::menu_item("Rename Space", true, move |this| this.rename_space(&rename)),
+                        None,
+                        crate::settings::menu_item("Close Space", closable, move |this| {
+                            this.with_model(|model| {
+                                let _ = model.delete_session(&close);
+                            });
+                            this.refresh_url();
+                        }),
+                    ];
+                    let (x, y) = this.engine.pointer().unwrap_or_default();
+                    this.show_menu(rows, point(x as f32, y as f32));
+                }
+            });
+            let mark = text(space_mark(&session.name), 13., Weight::Medium, if on { Ink::Primary } else { Ink::Secondary });
+            let tile = Node::Item { height: size, click: Some(switch), drag: None, children: vec![Node::Center(Box::new(mark))] };
+            // The profile badges' corners, without their colour: a space belongs to the profile above it.
+            let tile = Node::Round { radius: size * 0.27, tint: on.then_some(Ink::Secondary), child: Box::new(tile) };
+            let mut tile = Node::Menu { action: menu, child: Box::new(Node::Tip { tip: session.name.clone(), child: Box::new(tile) }) };
+            // Dragged out of the window, a space opens in a window of its own; one alone stays.
             if closable {
-                let close = pop.act({
-                    let id = id.clone();
-                    move |this| {
-                        this.with_model(|model| {
-                            let _ = model.delete_session(&id);
-                        });
-                        this.refresh_url();
-                    }
-                });
-                children.push(Node::Hover(true, Box::new(Node::Tool { symbol: "xmark", tip: "Close Space", action: close, on: false })));
-            }
-            let mut chip = Node::Item { height: 22., click: Some(switch), drag: None, children };
-            if id == active {
-                chip = Node::Round { radius: PILL_R, tint: Some(Ink::Secondary), child: Box::new(chip) };
-            } else {
-                chip = Node::Round { radius: PILL_R, tint: None, child: Box::new(chip) };
-            }
-            if tears {
                 let drag = pop.act(|_| {});
                 self.drag_items.push((drag, DragItem::Space(id)));
-                chip = Node::Drag { id: drag, child: Box::new(chip) };
+                tile = Node::Drag { id: drag, child: Box::new(tile) };
             }
-            chips.push(chip);
+            tiles.push(tile);
         }
-        let mut row = vec![Node::Reorder { list, gap: 4., horizontal: true, children: chips }];
-        if self.model.detached.is_none() {
-            let new_space = pop.act(|this| {
-                this.with_model(|model| {
-                    let _ = model.create_session();
-                });
-                this.refresh_url();
+        let new_space = pop.act(|this| {
+            this.with_model(|model| {
+                let _ = model.create_session();
             });
-            row.push(Node::Tool { symbol: "plus", tip: "New Space", action: new_space, on: false });
+            this.refresh_url();
+        });
+        let new_space = Node::Center(Box::new(Node::SymbolButton { symbol: "plus", tip: "New Space", action: new_space, on: false, size }));
+        (Node::Column { gap: 8., pad: (0., 0.), children: vec![Node::Reorder { list, gap: 8., horizontal: false, children: tiles }, new_space] }, switches)
+    }
+
+    /// The field renaming a space, on glass just right of its `tile` in the rail.
+    pub(crate) fn sync_space_rename(&mut self, tile: LogicalRect, pop: &mut Pop, bars: &mut Vec<&'static str>) {
+        let session = self.space_rename.as_ref().and_then(|id| self.model.lock().sessions.iter().find(|session| session.id == *id).cloned());
+        let Some(session) = session else {
+            return;
+        };
+        let field = Node::Width(150., Box::new(space_name_field(pop, &session)));
+        let rect = LogicalRect { x: tile.x + tile.width + 14., y: tile.y + (tile.height - SPACES_H) / 2., width: 162., height: SPACES_H };
+        self.engine.set_bar("space-rename", rect, Some(SPACES_H / 2.), &Node::Column { gap: 0., pad: (6., 2.), children: vec![field] });
+        bars.push("space-rename");
+        if std::mem::take(&mut self.space_caret) {
+            self.engine.focus_bar_field("space-rename");
         }
-        let _ = tabs;
-        (Node::Column { gap: 0., pad: (4., 2.), children: vec![Node::Row { gap: 4., children: row }] }, switches)
     }
 
     /// What follows the pointer while dragging: the snap target, a carried window, a tab pill or a space chip.
@@ -707,6 +772,7 @@ impl BrowserWindow {
                     let tab = self.tab_drag.as_ref().map(|(tab, _)| tab.id.clone()).unwrap_or_default();
                     self.drag_tab(&tab, phase, at);
                 }
+                NativeInput::Drag { phase, at, .. } if phase != Phase::Begin && self.shelf_drag.is_some() => self.drag_shelf(phase, at),
                 NativeInput::Drag { phase, at, .. } if phase != Phase::Begin && self.space_drag.is_some() => {
                     let space = self.space_drag.clone().unwrap_or_default();
                     self.drag_space(&space, phase, at);
@@ -720,6 +786,7 @@ impl BrowserWindow {
                         let space = space.clone();
                         self.drag_space(&space, phase, at);
                     }
+                    Some(DragItem::Shelf) => self.drag_shelf(phase, at),
                     None => {}
                 },
             }
@@ -732,7 +799,13 @@ impl BrowserWindow {
                 let Some(tab) = self.model.lock().tabs.iter().find(|tab| tab.id == id).cloned() else {
                     return;
                 };
-                let grab = self.slots.get(id).map_or(point(20., 10.), |slot| at - slot.origin);
+                // Where the pointer took the pill, scaled to the narrower pill that follows it: kept as measured on a
+                // wide pill (the active tab's), the pill hung off well to the left of the pointer.
+                let grab = self.slots.get(id).map_or(point(20., 10.), |slot| {
+                    let taken = at - slot.origin;
+                    let scale = drag_pill_w(f64::from(slot.size.width)) / f64::from(slot.size.width).max(1.);
+                    point(taken.x * scale as f32, taken.y)
+                });
                 self.tab_grab.set(grab);
                 self.tab_press = Some(at);
                 self.tab_drag = Some((tab, at));
@@ -843,4 +916,17 @@ fn rgba(color: crate::window::Color) -> [f64; 4] {
 
 fn bounds(rect: &LogicalRect) -> Bounds {
     Bounds::new(point(rect.x as f32, rect.y as f32), size(rect.width as f32, rect.height as f32))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn space_mark_numbers_default_names_and_initials_the_rest() {
+        assert_eq!(super::space_mark("Space 3"), "3");
+        assert_eq!(super::space_mark("Space 12"), "12");
+        assert_eq!(super::space_mark(" work "), "W");
+        assert_eq!(super::space_mark("Space Odyssey"), "S");
+        assert_eq!(super::space_mark("🎨 Design"), "🎨");
+        assert_eq!(super::space_mark(""), "S");
+    }
 }
