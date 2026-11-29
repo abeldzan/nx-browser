@@ -460,7 +460,7 @@ impl BrowserWindow {
                 let fonts = std::iter::once("System".to_string()).chain(crate::terminal::all_fonts().iter().cloned()).collect();
                 let font = pop.act(|this| {
                     let typed = this.typed(UI_FONT).trim().to_string();
-                    // "System" is the interface's own font, stored as none.
+                    // "System" is the system font, stored as none.
                     let font = if typed == "System" { String::new() } else { typed };
                     this.set_pref(|s| s.ui_font = font);
                 });
@@ -479,23 +479,8 @@ impl BrowserWindow {
                 backgrounds.push(button("Choose Image…", pop.act(|this| pick_path(this.shell.number(), false, |s, path| s.wallpaper = path)), Style::Plain, Key::None));
                 let mut page = vec![
                     setting("Theme", None, choice(pop, vec![("System", "system".to_string()), ("Light", "light".into()), ("Dark", "dark".into())], settings.theme.clone(), |s, v| s.theme = v)),
-                    setting("Font", Some("Used across the browser's interface. Type to search, or type any font name."), Node::Combo { field: UI_FONT, value: Initial(shown), items: fonts, submit: font }),
+                    setting("Web page font", Some("For pages that don't choose their own font. Type to search, or type any font name."), Node::Combo { field: UI_FONT, value: Initial(shown), items: fonts, submit: font }),
                     setting("Use font for web pages", Some("Pages that don't choose their own font use it."), switch(pop, settings.ui_font_pages, |s, v| s.ui_font_pages = v)),
-                    setting(
-                        "Font size",
-                        Some("Size of the browser's interface text."),
-                        stepper(pop, format!("{:.0} pt", settings.ui_font_size), |s| s.ui_font_size = (s.ui_font_size - 1.0).max(10.0), |s| s.ui_font_size = (s.ui_font_size + 1.0).min(18.0)),
-                    ),
-                    setting(
-                        "Line height",
-                        Some("Line height as a multiple of the font size."),
-                        stepper(
-                            pop,
-                            format!("{:.2}", settings.ui_line_height),
-                            |s| s.ui_line_height = ((s.ui_line_height - 0.05) * 100.0).round().max(100.0) / 100.0,
-                            |s| s.ui_line_height = ((s.ui_line_height + 0.05) * 100.0).round().min(200.0) / 100.0,
-                        ),
-                    ),
                     setting(
                         "Page zoom",
                         Some("Default zoom for web pages."),
@@ -537,12 +522,12 @@ impl BrowserWindow {
             )],
             SettingsSection::Privacy => {
                 let clear_history = pop.act(|this| {
-                    let _ = this.model.lock().clear_data(true, false);
-                    this.settings_note = Some("History cleared".into());
+                    let cleared = this.model.lock().clear_data(true, false);
+                    this.settings_note = Some(cleared.map_or_else(|error| format!("Couldn't clear history: {error}"), |()| "History cleared".into()));
                 });
                 let clear_downloads = pop.act(|this| {
-                    let _ = this.model.lock().clear_data(false, true);
-                    this.settings_note = Some("Download list cleared".into());
+                    let cleared = this.model.lock().clear_data(false, true);
+                    this.settings_note = Some(cleared.map_or_else(|error| format!("Couldn't clear the download list: {error}"), |()| "Download list cleared".into()));
                 });
                 let clear_site_data = pop.act(|this| {
                     let store = Some(this.model.lock()).and_then(|model| model.active_profile().map(|p| p.data_store_id.clone()));
@@ -816,9 +801,9 @@ impl BrowserWindow {
             let mut model = self.model.lock();
             // Blur saves too, so leaving the field untouched must not rename or note anything.
             if model.profiles.iter().any(|profile| profile.id == id && profile.name != name) {
-                let _ = model.rename_profile(&id, &name);
+                let renamed = model.rename_profile(&id, &name);
                 drop(model);
-                self.settings_note = Some("Profile renamed".into());
+                self.settings_note = Some(renamed.map_or_else(|error| format!("Couldn't rename the profile: {error}"), |()| "Profile renamed".into()));
             }
         }
         self.notify();

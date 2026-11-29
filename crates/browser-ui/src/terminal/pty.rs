@@ -1,11 +1,10 @@
 //! The local shell behind a terminal tab (adapted from kubenx's local_shell).
 
-use futures::channel::mpsc::{channel, Receiver};
-use futures::SinkExt;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 pub struct Pty {
     master: Box<dyn MasterPty + Send>,
@@ -49,11 +48,11 @@ pub fn spawn(shell: &str, cwd: &Path, size: PtySize) -> anyhow::Result<(Pty, Rec
         }
     });
     // Bounded so a flood (`yes`, a huge `cat`) waits on the shell instead of queueing without limit.
-    let (mut tx, rx) = channel(8);
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
     std::thread::spawn(move || {
         let mut buf = vec![0u8; 64 * 1024];
         while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || futures::executor::block_on(tx.send(buf[..n].to_vec())).is_err() {
+            if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
                 break;
             }
         }

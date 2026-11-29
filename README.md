@@ -2,7 +2,7 @@
 
 A fast, keyboard-first web browser for macOS, written in Rust.
 
-NxBrowser draws its interface with [GPUI](https://www.gpui.rs) (the GPU UI framework behind Zed) and renders pages with the system WebKit (`WKWebView`), the same engine as Safari. It runs Chrome Web Store extensions, keeps every profile fully isolated, tiles pages like a window manager, and has a real terminal built in.
+NxBrowser draws its interface with native AppKit controls and renders pages with the system WebKit (`WKWebView`), the same engine as Safari. It runs Chrome Web Store extensions, keeps every profile fully isolated, tiles pages like a window manager, and has a real terminal built in.
 
 > **Status:** early and moving fast. Expect rough edges. macOS only for now.
 
@@ -67,7 +67,7 @@ Inspired by Arc, Vivaldi and Zen. You can:
 - Pages can be inspected from Safari's Develop menu (⌥⌘I).
 
 ### Performance
-- Pages are GPU-rendered through Metal. Embedded web views move in the same frame as the interface.
+- Native AppKit interface: web views are ordinary views in the window, so they move in the same frame as the interface.
 - WebViews are created lazily, and background tabs are suspended after a configurable time and live-tab limit. Suspended tabs stay in the tab bar but use no memory until you open them again.
 - Sessions are saved continuously, so a crash or restart brings every tab back.
 
@@ -107,7 +107,7 @@ These are the defaults. All of them can be changed in Settings.
 
 Requirements:
 - macOS 14 or newer
-- Xcode with the Metal toolchain (GPUI compiles its shaders with it)
+- Xcode 26 or newer (`actool` compiles the app icon)
 - Rust. `rust-toolchain.toml` pins the version, so `rustup` installs it for you.
 
 ```bash
@@ -130,7 +130,7 @@ This produces an ad-hoc signed `NxBrowser.app` with the bundle ID `dev.nxbrowser
 ### Tests
 
 ```bash
-cargo test -p browser-core -p browser-extensions
+cargo test --workspace
 cargo run -p nxbrowser -- --self-test
 ```
 
@@ -141,13 +141,12 @@ cargo run -p nxbrowser -- --self-test
 | Crate | What it does |
 |---|---|
 | `crates/app` | The `nxbrowser` binary, `Info.plist` and app icon |
-| `crates/browser-ui` | The GPUI interface: windows, tiling, palette, settings, passwords, terminal |
+| `crates/browser-ui` | The interface logic: windows, tiling, palette, settings, passwords, terminal |
 | `crates/browser-core` | Platform-independent model: profiles, tabs, sessions, settings, URL handling, password crypto |
 | `crates/browser-engine` | The `WebEngine` trait and the shared shortcut table |
-| `crates/browser-engine-macos` | The WebKit implementation: `WKWebView`, extensions, downloads, Keychain |
+| `crates/browser-engine-macos` | The AppKit and WebKit side: native windows and controls, `WKWebView`, extensions, downloads, Keychain |
 | `crates/browser-extensions` | Manifest parsing, Chrome Web Store install and API polyfills |
 | `crates/browser-storage` | SQLite persistence |
-| `vendor/gpui-apple` | Patched GPUI macOS backend (synced Metal presents) |
 
 The original spec is in `plan.md`, and progress against it is tracked in `IMPLEMENTATION.md`.
 

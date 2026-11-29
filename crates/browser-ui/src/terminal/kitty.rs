@@ -335,7 +335,10 @@ fn decode(control: &Control, payload: &[u8]) -> Result<RgbaImage, &'static str> 
             }
             let bytes = std::fs::read(&path).map_err(|_| "EBADF:unreadable file")?;
             // Temp files are the terminal's to delete, but only protocol-named ones in a temp directory (per the spec).
-            let in_temp = [std::env::temp_dir(), "/tmp".into(), "/private/tmp".into()].iter().any(|dir| path.starts_with(dir));
+            // Resolved first: `/tmp/../Users/…` or a symlink under /tmp would pass a plain prefix check.
+            let in_temp = path.canonicalize().is_ok_and(|real| {
+                [std::env::temp_dir(), "/tmp".into()].iter().filter_map(|dir| dir.canonicalize().ok()).any(|dir| real.starts_with(dir))
+            });
             let named = path.file_name().is_some_and(|name| name.to_string_lossy().contains("tty-graphics-protocol"));
             if control.medium == b't' && in_temp && named {
                 let _ = std::fs::remove_file(&path);
@@ -454,7 +457,11 @@ mod tests {
         std::fs::write(&path, png(1, 1)).unwrap();
         let outcome = Graphics::default().handle(format!("a=T,f=100,t=t;{}", b64(path.to_string_lossy().as_bytes())).as_bytes());
         let kept = path.exists();
+        // The same file named through /tmp (a symlink to /private/tmp, so two `..` reach `/`).
+        let through_temp = format!("/tmp/../..{}", path.display());
+        Graphics::default().handle(format!("a=T,f=100,t=t;{}", b64(through_temp.as_bytes())).as_bytes());
+        let kept_dotted = path.exists();
         let _ = std::fs::remove_file(&path);
-        assert!(outcome.show.is_some() && kept);
+        assert!(outcome.show.is_some() && kept && kept_dotted);
     }
 }

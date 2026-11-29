@@ -34,7 +34,7 @@ open: bundle
 
 # Unit tests.
 test:
-    cargo test -p browser-core -p browser-extensions -p browser-ui
+    cargo test --workspace
 
 # End-to-end check: profiles, JS, resizing, example extension; exits when done.
 self-test:

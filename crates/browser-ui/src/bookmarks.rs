@@ -40,8 +40,12 @@ impl BrowserWindow {
             normalize_url(&raw, model.settings.search_template(), model.settings.https_only)
         };
         let title = if title.is_empty() { site_host(&url) } else { title };
-        let _ = self.model.lock().save_bookmark(id.as_deref(), &url, &title, pinned);
-        self.bookmark_edit = None;
+        let saved = self.model.lock().save_bookmark(id.as_deref(), &url, &title, pinned);
+        match saved {
+            // The sheet stays open, so what was typed isn't lost.
+            Err(error) => self.status = format!("Couldn't save the bookmark: {error}"),
+            Ok(()) => self.bookmark_edit = None,
+        }
         self.notify();
     }
 

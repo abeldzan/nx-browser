@@ -466,6 +466,15 @@ pub fn set_clipboard_text(text: &str) {
     pasteboard.setString_forType(&NSString::from_str(text), unsafe { objc2_app_kit::NSPasteboardTypeString });
 }
 
+/// A password on the clipboard: kept off Universal Clipboard, and marked (nspasteboard.org) so clipboard managers skip it.
+pub fn set_secret_clipboard_text(text: &str) {
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    // Clears it, like `clearContents`.
+    pasteboard.prepareForNewContentsWithOptions(objc2_app_kit::NSPasteboardContentsOptions::CurrentHostOnly);
+    pasteboard.setString_forType(&NSString::from_str(text), unsafe { objc2_app_kit::NSPasteboardTypeString });
+    pasteboard.setString_forType(&NSString::from_str(""), &NSString::from_str("org.nspasteboard.ConcealedType"));
+}
+
 impl NxTermView {
     /// A press: keys come here, then the host; false if the host didn't use it.
     fn press(&self, event: &NSEvent, button: MouseButton) -> bool {

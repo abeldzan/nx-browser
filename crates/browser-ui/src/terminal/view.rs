@@ -16,7 +16,6 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, CursorShape, NamedColor, Rgb};
 use browser_core::Settings;
 use browser_engine_macos::{TermHost, TermImage, TermInput, TermPaint, TermSpan, TermSurface};
-use futures::StreamExt;
 use portable_pty::PtySize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -128,11 +127,11 @@ impl TerminalView {
         };
         view.apply_prefs(settings);
         match pty::spawn(&settings.terminal_shell, cwd, view.pty_size(rows, cols)) {
-            Ok((pty, mut output)) => {
+            Ok((pty, output)) => {
                 view.pty = Some(pty);
                 let id = tab_id.to_string();
                 std::thread::spawn(move || {
-                    while let Some(mut bytes) = futures::executor::block_on(output.next()) {
+                    while let Ok(mut bytes) = output.recv() {
                         // Coalesce what already arrived so a flood of output costs one feed.
                         while let Ok(more) = output.try_recv() {
                             bytes.extend_from_slice(&more);

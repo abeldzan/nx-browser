@@ -11,10 +11,10 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 
 ## Sprint 1 — foundation
 
-- [x] Rust workspace with GPUI
-- [x] GPUI window with toolbar and content region
-- [x] WKWebView embedded in the GPUI window
-- [x] WebView bounds follow GPUI layout
+- [x] Rust workspace with a native AppKit interface (first built on GPUI, since replaced)
+- [x] Window with toolbar and content region
+- [x] WKWebView embedded in the window
+- [x] WebView bounds follow the layout
 - [x] URL bar, back, forward, refresh
 - [x] Page title and loading state
 - [x] Keyboard focus, scrolling, text selection, and resize path
@@ -52,7 +52,7 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 - [x] Runtime `action.setIcon` and `action.disable` on the title bar buttons
 - [x] Native messaging (`runtime.sendNativeMessage`/`connectNative`) through Chrome's host manifests; `chrome.downloads.download` through the same bridge into the app
 - [x] Stubs for the Chrome namespaces WebKit lacks (bookmarks, history, sessions, tts, browsingData, proxy…), only for extensions that ask for them
-- [x] Extension new tab pages (`chrome_url_overrides.newtab`); `.crx` installs from disk under their signed id
+- [x] Extension new tab pages (`chrome_url_overrides.newtab`); `.crx` installs from disk (under an id from their path: the header id is unverified)
 - [ ] Action button right-click menu (`contexts: ["action"]`), `setTitle` tooltips, and `openPanelOnActionClick: false` (a side-panel button never fires `action.onClicked`)
 
 ## Phase 5 — performance
@@ -93,7 +93,7 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 
 ## Verification
 
-Proven by `cargo test -p browser-core -p browser-extensions` (17 tests) and `cargo run -p nxbrowser -- --self-test` (`SELFTEST OK`):
+Proven by `cargo test --workspace` and `cargo run -p nxbrowser -- --self-test` (`SELFTEST OK`):
 
 - Two profiles on the same origin keep separate `localStorage` (`A` vs `B`) in the same process, via distinct `WKWebsiteDataStore` identifiers.
 - JavaScript evaluation returns `2`.

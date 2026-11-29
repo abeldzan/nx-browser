@@ -465,6 +465,7 @@ impl Extensions {
             if state.active.as_deref() == Some(tab_id) {
                 state.active = None;
             }
+            state.icons.retain(|(.., tab), _| tab.as_deref() != Some(tab_id));
             let Some(tab) = state.tabs.iter().position(|tab| tab.ivars().tab_id == tab_id).map(|index| state.tabs.remove(index)) else {
                 return;
             };

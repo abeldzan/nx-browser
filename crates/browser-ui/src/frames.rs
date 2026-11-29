@@ -623,9 +623,9 @@ impl BrowserWindow {
                         crate::settings::menu_item("Rename Space", true, move |this| this.rename_space(&rename)),
                         None,
                         crate::settings::menu_item("Close Space", closable, move |this| {
-                            this.with_model(|model| {
-                                let _ = model.delete_session(&close);
-                            });
+                            if let Err(error) = this.with_model(|model| model.delete_session(&close)) {
+                                this.status = format!("Couldn't close the space: {error}");
+                            }
                             this.refresh_url();
                         }),
                     ];

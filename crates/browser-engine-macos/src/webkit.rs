@@ -556,7 +556,12 @@ define_class!(
                 WKMediaCaptureType::CameraAndMicrophone => "camera-microphone",
                 _ => "camera",
             };
-            let origin = format!("{}://{}", ns_string(&origin.protocol()), ns_string(&origin.host()));
+            // The port too (0 is the scheme's default): a grant to localhost:3000 isn't one to localhost:8080.
+            let port = match unsafe { origin.port() } {
+                0 => String::new(),
+                port => format!(":{port}"),
+            };
+            let origin = format!("{}://{}{port}", ns_string(&origin.protocol()), ns_string(&origin.host()));
             let key = format!("{origin}\n{kind}");
             let decision = self
                 .ivars()
@@ -887,14 +892,7 @@ impl MacEngine {
             self.cookie_dir = None;
             return;
         }
-        self.cookie_restore = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "plist"))
-            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
-            .collect();
+        self.cookie_restore = cookie_snapshots(&dir);
         self.cookie_dir = Some(dir);
     }
 
@@ -905,7 +903,8 @@ impl MacEngine {
         };
         for id in &self.cookie_used {
             // Saving mid-restore would overwrite the snapshot with the cookies not yet put back.
-            if self.held_loads.borrow().contains_key(id) {
+            // Private stores live in memory only: their cookies never touch the disk.
+            if id.starts_with(PRIVATE_PREFIX) || self.held_loads.borrow().contains_key(id) {
                 continue;
             }
             let Ok(store) = data_store(id, mtm) else {
@@ -2163,6 +2162,7 @@ impl WebEngine for MacEngine {
 
     fn close_tab(&mut self, tab_id: &str) {
         MUTED.with_borrow_mut(|muted| muted.remove(tab_id));
+        self.hold_media.remove(tab_id);
         self.extensions.closed(tab_id);
         self.drop_view(tab_id);
     }
@@ -2351,16 +2351,16 @@ impl WebEngine for MacEngine {
             return;
         };
         PRIVATE_STORES.with_borrow_mut(|stores| stores.remove(data_store_id));
+        self.cookie_used.remove(data_store_id);
+        if let Some(dir) = &self.cookie_dir {
+            let _ = std::fs::remove_file(dir.join(format!("{data_store_id}.plist")));
+        }
         let Ok(uuid) = parse_uuid(data_store_id) else {
             return;
         };
         let block = RcBlock::new(|_error: *mut NSError| {});
         unsafe {
             WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&uuid, &block, mtm);
-        }
-        self.cookie_used.remove(data_store_id);
-        if let Some(dir) = &self.cookie_dir {
-            let _ = std::fs::remove_file(dir.join(format!("{data_store_id}.plist")));
         }
     }
 
@@ -2766,9 +2766,31 @@ fn in_fullscreen(view: &WKWebView) -> bool {
     (unsafe { view.fullscreenState() }) != WKFullscreenState::NotInFullscreen
 }
 
+/// Must match `browser_core::PRIVATE_STORE_PREFIX`; this crate does not depend on browser-core.
+const PRIVATE_PREFIX: &str = "private-";
+
+/// Stores with a session-cookie snapshot in `dir`; snapshots of private stores (left by older builds) are deleted.
+fn cookie_snapshots(dir: &Path) -> HashSet<String> {
+    let stems = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "plist"))
+        .filter_map(|path| Some((path.file_stem()?.to_str()?.to_string(), path)));
+    let mut kept = HashSet::new();
+    for (stem, path) in stems {
+        if stem.starts_with(PRIVATE_PREFIX) {
+            let _ = std::fs::remove_file(path);
+        } else {
+            kept.insert(stem);
+        }
+    }
+    kept
+}
+
 fn data_store(id: &str, mtm: MainThreadMarker) -> anyhow::Result<Retained<WKWebsiteDataStore>> {
-    // Must match `browser_core::PRIVATE_STORE_PREFIX`; this crate does not depend on browser-core.
-    if id.starts_with("private-") {
+    if id.starts_with(PRIVATE_PREFIX) {
         // One in-memory store per private profile, so its tabs share cookies; dropped with the profile.
         return Ok(PRIVATE_STORES.with_borrow_mut(|stores| {
             stores.entry(id.to_string()).or_insert_with(|| unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) }).clone()
@@ -3507,6 +3529,21 @@ mod tests {
         super::write_session_cookies(&path, &cookies("keep=1; Path=/; Max-Age=3600"));
         assert!(!path.exists());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn private_cookie_snapshots_are_deleted_not_restored() {
+        let dir = std::env::temp_dir().join(format!("nx-snapshots-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = uuid::Uuid::new_v4().to_string();
+        let private = format!("{}{}", super::PRIVATE_PREFIX, uuid::Uuid::new_v4());
+        for name in [&store, &private] {
+            fs::write(dir.join(format!("{name}.plist")), "x").unwrap();
+        }
+        assert_eq!(super::cookie_snapshots(&dir), std::collections::HashSet::from([store.clone()]));
+        assert!(dir.join(format!("{store}.plist")).exists());
+        assert!(!dir.join(format!("{private}.plist")).exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn read_via(dir: &std::path::Path, store: &str) -> String {

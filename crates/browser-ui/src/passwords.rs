@@ -311,7 +311,7 @@ impl BrowserWindow {
                 this.with_unlock("copy a saved password", move |this| {
                     let profile_id = this.manager_profile();
                     if let Ok(Some(password)) = this.model.lock().login_password(&profile_id, &id, None) {
-                        browser_engine_macos::set_clipboard_text(&password);
+                        browser_engine_macos::set_secret_clipboard_text(&password);
                         this.settings_note = Some("Password copied".into());
                     }
                     this.notify();
@@ -470,7 +470,10 @@ impl BrowserWindow {
         if let Some(id) = id.clone() {
             let delete = pop.act(move |this| {
                 let profile_id = this.manager_profile();
-                let _ = this.model.lock().delete_login(&profile_id, &id);
+                if let Err(error) = this.model.lock().delete_login(&profile_id, &id) {
+                    this.settings_note = Some(format!("Couldn't delete the password: {error}"));
+                    return;
+                }
                 this.passwords.edit = None;
                 this.passwords.revealed.remove(&id);
                 this.passwords.health.clear();

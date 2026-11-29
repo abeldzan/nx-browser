@@ -16,7 +16,6 @@ browser-storage = { path = "../browser-storage" }
 core-text = "21"
 dispatch2 = "0.3"
 flate2 = "1"
-futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 libc = "0.2"
 portable-pty = "0.9"

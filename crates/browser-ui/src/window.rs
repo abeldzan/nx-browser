@@ -11,7 +11,7 @@ use browser_core::{
 };
 use browser_engine::{DialogKind, Dir, EngineEvent, EngineSettings, Hole, LogicalRect, Notch, ScreenshotArea, Shortcut, WebEngine};
 use browser_engine_macos::{Extensions, LiveTab, MacEngine, EXTENSION_SCHEME};
-use browser_extensions::{crx_id, discover, install_from_store, local_id, unpack_crx, patch_missing_apis, patch_unpacked_copy, read_manifest, store_id, Manifest};
+use browser_extensions::{discover, install_from_store, local_id, unpack_crx, patch_missing_apis, patch_unpacked_copy, read_manifest, store_id, Manifest};
 use crate::geom::{point, size, Bounds, Point, Size};
 use browser_engine_macos::ShellWindow;
 use crate::settings::logical;
@@ -1216,11 +1216,12 @@ impl BrowserWindow {
         });
     }
 
-    /// Unpacked into our folder under the id its CRX3 header was signed for, so it is the extension Chrome would run.
+    /// Unpacked into our folder under an id made from its path. Never the id in its CRX header: nothing checks that
+    /// against the signature, so a crafted package could take over an installed extension's folder, storage and native hosts.
     fn install_package(&mut self, path: &std::path::Path) {
         // shortcut: unpacks on the main thread; local packages are small, move to `installs_tx` if one stalls.
         let installed = std::fs::read(path).map_err(anyhow::Error::from).and_then(|bytes| {
-            let id = crx_id(&bytes).unwrap_or_else(|| local_id(path));
+            let id = local_id(path);
             let dest = app_support_dir().join("extensions").join(&id);
             unpack_crx(&bytes, &dest)?;
             Ok((id, dest))
@@ -1866,10 +1867,10 @@ impl BrowserWindow {
         };
         match serde_json::from_str(&text) {
             Ok(bundle) => {
-                self.with_model(|model| {
-                    let _ = model.import_bundle(bundle);
-                });
-                self.status = "Profile imported".into();
+                self.status = match self.with_model(|model| model.import_bundle(bundle)) {
+                    Ok(_) => "Profile imported".into(),
+                    Err(error) => format!("Couldn't import the profile: {error:#}"),
+                };
             }
             Err(error) => self.status = error.to_string(),
         }

@@ -47,11 +47,11 @@ jobs:
           c=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "v$c" = "$TAG" ] || { echo "Tag $TAG != Cargo.toml version v$c"; exit 1; }
 
-      # GPUI compiles its shaders with `xcrun metal`, which Xcode 26 ships as a separate download.
-      - name: Install Metal toolchain
-        run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-
       - uses: Swatinem/rust-cache@v2
+
+      # Every user installs this build automatically, so a failing test stops the release.
+      - name: Test
+        run: cargo test --workspace
 
       - name: Build NxBrowser.dmg
         run: scripts/bundle-macos.sh

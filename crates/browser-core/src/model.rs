@@ -151,6 +151,8 @@ pub struct BundleTab {
 pub struct BundleBookmark {
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -576,13 +578,14 @@ impl Model {
         if siblings.len() <= 1 || !siblings.iter().any(|id| id == session_id) {
             return Ok(());
         }
-        for tab in self.tabs.iter().filter(|tab| tab.session_id == session_id) {
-            self.effects.push(Effect::CloseTab { tab_id: tab.id.clone() });
-        }
         let tx = self.storage.conn().unchecked_transaction()?;
         self.storage.execute("DELETE FROM tabs WHERE session_id = ?1", params![session_id])?;
         self.storage.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         tx.commit()?;
+        // Only once the rows are gone: closed on screen but kept in the database, the tabs would come back at launch.
+        for tab in self.tabs.iter().filter(|tab| tab.session_id == session_id) {
+            self.effects.push(Effect::CloseTab { tab_id: tab.id.clone() });
+        }
         if self.active_session_id == session_id {
             let index = siblings.iter().position(|id| id == session_id).unwrap_or(0);
             let next = siblings.iter().filter(|id| *id != session_id).nth(index.saturating_sub(1)).cloned().unwrap_or_default();
@@ -1322,6 +1325,7 @@ impl Model {
     /// Leaves out saved passwords on purpose: the bundle is plain JSON. They leave only through the CSV export.
     pub fn export_active(&self) -> anyhow::Result<ProfileBundle> {
         let profile = self.active_profile().context("no profile")?;
+        // shortcut: only the active space's tabs; the bundle has no spaces yet, add them if users export multi-space profiles.
         let tabs = self
             .session_tabs()
             .into_iter()
@@ -1334,17 +1338,15 @@ impl Model {
         let bookmarks = self
             .bookmarks()?
             .into_iter()
-            .map(|item| BundleBookmark { url: item.url, title: item.title })
+            .map(|item| BundleBookmark { url: item.url, title: item.title, pinned: item.pinned })
             .collect();
+        // All of it, not `history()`: that is the newest 40 for the panels.
         let history = self
-            .history()?
-            .into_iter()
-            .map(|item| BundleHistory {
-                url: item.url,
-                title: item.title,
-                visited_at: item.visited_at,
-            })
-            .collect();
+            .storage
+            .conn()
+            .prepare_cached("SELECT url, title, visited_at FROM history WHERE profile_id = ?1 ORDER BY visited_at")?
+            .query_map(params![profile.id], |row| Ok(BundleHistory { url: row.get(0)?, title: row.get(1)?, visited_at: row.get(2)? }))?
+            .collect::<Result<Vec<_>, _>>()?;
         let permissions = self
             .permissions_map()?
             .into_iter()
@@ -1397,8 +1399,8 @@ impl Model {
         }
         for bookmark in bundle.bookmarks {
             self.storage.execute(
-                "INSERT INTO bookmarks (id, profile_id, url, title, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![Uuid::new_v4().to_string(), id, bookmark.url, bookmark.title, now_secs()],
+                "INSERT INTO bookmarks (id, profile_id, url, title, created_at, pinned) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), id, bookmark.url, bookmark.title, now_secs(), bookmark.pinned],
             )?;
         }
         for entry in bundle.history {
@@ -1736,6 +1738,25 @@ mod tests {
         bundle.profile.data_store_id = unused.clone();
         let restored = model.import_bundle(bundle).unwrap();
         assert_eq!(store(&model, &restored), unused);
+    }
+
+    #[test]
+    fn export_keeps_all_history_and_pinned_bookmarks() {
+        let mut model = Model::open(Storage::open_in_memory().unwrap()).unwrap();
+        let now = now_secs();
+        for n in 0..100 {
+            visit_at(&model, &format!("https://example.com/{n}"), "Page", now - n);
+        }
+        model.save_bookmark(None, "https://pinned.example/", "Pinned", true).unwrap();
+        let bundle: ProfileBundle = serde_json::from_str(&serde_json::to_string(&model.export_active().unwrap()).unwrap()).unwrap();
+        assert_eq!(bundle.history.len(), 100);
+        model.import_bundle(bundle).unwrap();
+        let count: i64 = model.storage.conn().query_row("SELECT COUNT(*) FROM history WHERE profile_id = ?1", params![model.active_profile_id], |row| row.get(0)).unwrap();
+        assert_eq!(count, 100);
+        assert!(model.bookmarks().unwrap().iter().any(|b| b.url == "https://pinned.example/" && b.pinned));
+        // Bundles from before `pinned` still load.
+        let old = r#"{"profile":{"name":"Old","data_store_id":"x"},"tabs":[],"bookmarks":[{"url":"https://a/","title":"A"}],"history":[],"permissions":[]}"#;
+        assert!(!serde_json::from_str::<ProfileBundle>(old).unwrap().bookmarks[0].pinned);
     }
 
     #[test]
