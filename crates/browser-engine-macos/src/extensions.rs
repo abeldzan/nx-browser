@@ -18,7 +18,7 @@ use browser_engine::EngineEvent;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
-use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSGraphicsContext, NSImage, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSViewController};
+use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSGraphicsContext, NSImage, NSMenuItem, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSViewController};
 use objc2_foundation::{NSArray, NSData, NSDate, NSDictionary, NSError, NSJSONReadingOptions, NSJSONSerialization, NSJSONWritingOptions, NSLocalizedDescriptionKey, NSLocale, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSet, NSSize, NSString, NSURL, NSURLRequest, NSUserDefaults, NSNotification, NSNotificationCenter};
 use objc2_web_kit::{
     WKWebExtension, WKWebExtensionAction, WKWebExtensionContext, WKWebExtensionContextPermissionStatus,
@@ -323,14 +323,26 @@ impl Extensions {
         true
     }
 
-    pub fn badge(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> String {
-        let Some(context) = self.context(id, store_id) else {
-            return String::new();
-        };
+    /// The extension's action as it stands for that tab, or its default one.
+    fn action(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> Option<Retained<WKWebExtensionAction>> {
+        let context = self.context(id, store_id)?;
         let tab = tab_id.and_then(|tab_id| self.tab(tab_id));
         unsafe { context.actionForTab(tab.as_deref().map(ProtocolObject::from_ref)) }
-            .map(|action| unsafe { action.badgeText() }.to_string())
-            .unwrap_or_default()
+    }
+
+    pub fn badge(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> String {
+        self.action(id, store_id, tab_id).map(|action| unsafe { action.badgeText() }.to_string()).unwrap_or_default()
+    }
+
+    /// The button's tooltip: `action.setTitle`, else the manifest's `default_title`, else the extension's name.
+    pub fn action_label(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> String {
+        self.action(id, store_id, tab_id).map(|action| unsafe { action.label() }.to_string()).unwrap_or_default()
+    }
+
+    /// The extension's own items for its button's right-click menu (`contextMenus` with `contexts: ["action"]`);
+    /// WebKit runs a picked one.
+    pub fn action_menu(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> Vec<Retained<NSMenuItem>> {
+        self.action(id, store_id, tab_id).map(|action| unsafe { action.menuItems() }.to_vec()).unwrap_or_default()
     }
 
     /// The action's icon as WebKit has it now (`action.setIcon`, else the manifest's), as a PNG file the UI can show.
@@ -349,11 +361,7 @@ impl Extensions {
 
     /// False while the extension has turned its button off (`action.disable`).
     pub fn action_enabled(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> bool {
-        let Some(context) = self.context(id, store_id) else {
-            return true;
-        };
-        let tab = tab_id.and_then(|tab_id| self.tab(tab_id));
-        unsafe { context.actionForTab(tab.as_deref().map(ProtocolObject::from_ref)) }.is_none_or(|action| unsafe { action.isEnabled() })
+        self.action(id, store_id, tab_id).is_none_or(|action| unsafe { action.isEnabled() })
     }
 
     /// The page an extension running in this profile puts in place of the new tab page (`chrome_url_overrides.newtab`).
@@ -411,14 +419,7 @@ impl Extensions {
         }
         // Side panels aren't tabs in Chrome: Kluff only trusts its panel's messages when `sender.tab` is unset.
         if self.is_side_panel(url, store_id) {
-            let pending = {
-                let mut state = self.0.borrow_mut();
-                let index = state.pending_tabs.iter().position(|pending| pending.url == url);
-                index.map(|index| state.pending_tabs.remove(index))
-            };
-            if let Some(pending) = pending {
-                answer(pending, None);
-            }
+            self.panel_shown(url);
             return;
         }
         let (pending, controller) = {
@@ -506,6 +507,20 @@ impl Extensions {
         let previous = previous.and_then(|id| self.tab(&id));
         if let Some(controller) = self.tab_controller(&tab) {
             unsafe { controller.didActivateTab_previousActiveTab(ProtocolObject::from_ref(&*tab), previous.as_deref().map(ProtocolObject::from_ref)) };
+        }
+    }
+
+    /// A side panel at `url` opened or came forward: answers the `tabs.create` (`sidePanel.open`) that asked for it
+    /// with no tab, as side panels aren't tabs. One already open never reaches `opened`, and an unanswered request
+    /// would claim the next tab the user opens.
+    pub fn panel_shown(&self, url: &str) {
+        let pending = {
+            let mut state = self.0.borrow_mut();
+            let index = state.pending_tabs.iter().position(|pending| pending.url == url);
+            index.map(|index| state.pending_tabs.remove(index))
+        };
+        if let Some(pending) = pending {
+            answer(pending, None);
         }
     }
 

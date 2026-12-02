@@ -1264,13 +1264,20 @@ impl BrowserWindow {
     /// under the title bar in a torn-off window) or `onClicked` via WebKit, or its side panel in a slim window.
     pub(crate) fn open_extension(&mut self, id: &str, at: Point) {
         let meta = self.ext_meta.get(id).cloned().unwrap_or_default();
-        match self.panel_url(id).filter(|_| !meta.popup) {
-            Some(url) => self.open_extension_panel(id, &url),
-            None => {
-                let (store, tab) = (self.active_store(), self.active_tab_id());
-                let (x, y) = (f64::from(at.x), f64::from(at.y));
-                let anchor = if self.model.detached.is_some() { [x - 13., 0., 26., f64::from(self.titlebar_h())] } else { [x - 13., y - 13., 26., 26.] };
-                if !self.engine.extensions().perform_action(id, &store, tab.as_deref(), anchor) {
+        let panel = self.panel_url(id).filter(|_| !meta.popup);
+        // A side panel opens straight away only for an extension that can't hear the click; otherwise `action.onClicked`
+        // fires and the polyfill opens the panel if the extension wants that (`openPanelOnActionClick`).
+        if let Some(url) = panel.as_ref().filter(|_| !meta.action) {
+            return self.open_extension_panel(id, url);
+        }
+        let (store, tab) = (self.active_store(), self.active_tab_id());
+        let (x, y) = (f64::from(at.x), f64::from(at.y));
+        let anchor = if self.model.detached.is_some() { [x - 13., 0., 26., f64::from(self.titlebar_h())] } else { [x - 13., y - 13., 26., 26.] };
+        if !self.engine.extensions().perform_action(id, &store, tab.as_deref(), anchor) {
+            // No page to click on: a panel needs none, so it opens anyway.
+            match panel {
+                Some(url) => self.open_extension_panel(id, &url),
+                None => {
                     self.status = format!("Open a website to use {}", meta.name);
                     self.notify();
                 }
@@ -1314,6 +1321,7 @@ impl BrowserWindow {
 
     /// A side panel: a narrow window docked right, titled with just the extension. One per space.
     fn open_extension_panel(&mut self, id: &str, url: &str) {
+        self.engine.extensions().panel_shown(url);
         let open = self
             .model
             .lock()

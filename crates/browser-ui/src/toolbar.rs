@@ -80,12 +80,22 @@ impl BrowserWindow {
                 let icon = self.engine.extensions().action_icon(&id, &store, tab.as_deref()).or_else(|| self.ext_meta.get(&id).and_then(|meta| meta.icon.clone()));
                 let badge = self.engine.extensions().badge(&id, &store, tab.as_deref());
                 let enabled = self.engine.extensions().action_enabled(&id, &store, tab.as_deref());
-                let open = pop.act(move |this| {
-                    let (x, y) = this.engine.pointer().unwrap_or_default();
-                    this.open_extension(&id, point(x as f32, y as f32));
+                let tip = Some(self.engine.extensions().action_label(&id, &store, tab.as_deref())).filter(|label| !label.is_empty()).unwrap_or_else(|| extension.name.clone());
+                let open = pop.act({
+                    let id = id.clone();
+                    move |this| {
+                        let (x, y) = this.engine.pointer().unwrap_or_default();
+                        this.open_extension(&id, point(x as f32, y as f32));
+                    }
+                });
+                let menu = pop.act(move |this| {
+                    let at = this.engine.pointer().unwrap_or_default();
+                    let (store, tab) = (this.active_store(), this.active_tab_id());
+                    this.engine.show_action_menu(&id, &store, tab.as_deref(), at);
                 });
                 let image = crate::extensions::extension_image(&extension.name, icon, 16.);
-                let item = Node::Tip { tip: extension.name.clone(), child: Box::new(wrap(open, if enabled { image } else { Node::Faded(Box::new(image)) })) };
+                let item = Node::Tip { tip, child: Box::new(wrap(open, if enabled { image } else { Node::Faded(Box::new(image)) })) };
+                let item = Node::Menu { action: menu, child: Box::new(item) };
                 if badge.is_empty() { item } else { Node::Overlay { child: Box::new(item), corner: Box::new(text(badge, 8., Weight::Semibold, Ink::Accent)) } }
             })
             .collect()

@@ -11,6 +11,8 @@ pub struct Manifest {
     pub icon: Option<PathBuf>,
     pub popup: bool,
     pub side_panel: Option<String>,
+    /// Declares an MV3 `action`, so it has `chrome.action.onClicked` to hear its button.
+    pub action: bool,
 }
 
 pub fn read_manifest(dir: &Path) -> anyhow::Result<Manifest> {
@@ -32,6 +34,7 @@ pub fn read_manifest(dir: &Path) -> anyhow::Result<Manifest> {
         icon: icon.filter(|path| path.is_file()),
         popup: action["default_popup"].as_str().is_some_and(|page| !page.is_empty()),
         side_panel: json["side_panel"]["default_path"].as_str().map(str::to_string),
+        action: json["action"].is_object(),
     })
 }
 
@@ -80,7 +83,7 @@ mod tests {
         let manifest = read_manifest(&dir).unwrap();
         assert_eq!(manifest.name, "Hello");
         assert_eq!(manifest.icon, Some(dir.join("icon128.png")));
-        assert!(manifest.popup);
+        assert!(manifest.popup && manifest.action);
         assert_eq!(manifest.side_panel.as_deref(), Some("panel.html"));
         let _ = std::fs::remove_dir_all(dir);
     }

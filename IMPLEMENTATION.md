@@ -53,7 +53,7 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 - [x] Native messaging (`runtime.sendNativeMessage`/`connectNative`) through Chrome's host manifests; `chrome.downloads.download` through the same bridge into the app
 - [x] Stubs for the Chrome namespaces WebKit lacks (bookmarks, history, sessions, tts, browsingData, proxy…), only for extensions that ask for them
 - [x] Extension new tab pages (`chrome_url_overrides.newtab`); `.crx` installs from disk (under an id from their path: the header id is unverified)
-- [ ] Action button right-click menu (`contexts: ["action"]`), `setTitle` tooltips, and `openPanelOnActionClick: false` (a side-panel button never fires `action.onClicked`)
+- [x] Action button right-click menu (`contexts: ["action"]`), `setTitle` tooltips, and `openPanelOnActionClick` (a side-panel button fires `action.onClicked`; the panel opens when the extension asked for it or doesn't listen)
 
 ## Phase 5 — performance
 

@@ -1011,25 +1011,41 @@ impl MacEngine {
     /// Pops up a native menu at `at`, in window coordinates (top-left origin): `None` is a separator,
     /// `Some((title, enabled))` an item. A pick comes back as `EngineEvent::MenuPick` with its index in `items`.
     pub fn show_menu(&self, items: &[Option<(&str, bool)>], at: (f64, f64)) {
+        self.pop_up_menu(at, |menu, mtm| {
+            for (index, item) in items.iter().enumerate() {
+                let Some((title, enabled)) = item else {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    continue;
+                };
+                let entry = menu_item(mtm, title, sel!(pickContextItem:), "", false);
+                entry.setTag(index as isize);
+                entry.setEnabled(*enabled);
+                MENU_TARGET.with(|target| unsafe { entry.setTarget(Some(target)) });
+                menu.addItem(&entry);
+            }
+        });
+    }
+
+    /// Pops up an extension's own menu for its toolbar button at `at`, as `show_menu` places it; WebKit runs the
+    /// picked item. Nothing when the extension adds none.
+    pub fn show_action_menu(&self, id: &str, store_id: &str, tab_id: Option<&str>, at: (f64, f64)) {
+        let items = self.extensions.action_menu(id, store_id, tab_id);
+        if !items.is_empty() {
+            self.pop_up_menu(at, |menu, _| items.iter().for_each(|item| menu.addItem(item)));
+        }
+    }
+
+    fn pop_up_menu(&self, at: (f64, f64), fill: impl FnOnce(&NSMenu, MainThreadMarker)) {
         let Some(content) = self.content.clone() else {
             return;
         };
         let mtm = MainThreadMarker::new().expect("menus are shown on the main thread");
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!(""));
+        // Items keep the enabled state they were given, extensions' disabled ones included.
         menu.setAutoenablesItems(false);
         // The 13pt the chrome uses, not AppKit's larger default menu font.
         unsafe { menu.setFont(Some(&NSFont::menuFontOfSize(13.0))) };
-        for (index, item) in items.iter().enumerate() {
-            let Some((title, enabled)) = item else {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-                continue;
-            };
-            let entry = menu_item(mtm, title, sel!(pickContextItem:), "", false);
-            entry.setTag(index as isize);
-            entry.setEnabled(*enabled);
-            MENU_TARGET.with(|target| unsafe { entry.setTarget(Some(target)) });
-            menu.addItem(&entry);
-        }
+        fill(&menu, mtm);
         let y = if content.isFlipped() { at.1 } else { content.bounds().size.height - at.1 };
         let window_no = self.window_no;
         // Off the run loop: a menu's tracking loop inside an event handler would re-enter the UI.

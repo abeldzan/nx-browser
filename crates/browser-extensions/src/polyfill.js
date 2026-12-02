@@ -103,6 +103,10 @@
   let panelBehavior = { openPanelOnActionClick: false };
   let panelOptions = {};
   const panelPath = () => panelOptions.path || (manifest.side_panel && manifest.side_panel.default_path) || "";
+  const openPanel = method(() => {
+    const path = panelPath();
+    if (path && chrome.tabs && chrome.tabs.create) return chrome.tabs.create({ url: chrome.runtime.getURL(path) }).then(() => undefined);
+  });
   if (!hasPopup) define(chrome, "sidePanel", {
     setPanelBehavior: method((behavior) => {
       panelBehavior = { ...panelBehavior, ...behavior };
@@ -112,10 +116,7 @@
       panelOptions = { ...panelOptions, ...options };
     }),
     getOptions: method(() => ({ enabled: true, path: panelPath(), ...panelOptions })),
-    open: method(() => {
-      const path = panelPath();
-      if (path && chrome.tabs && chrome.tabs.create) return chrome.tabs.create({ url: chrome.runtime.getURL(path) }).then(() => undefined);
-    }),
+    open: openPanel,
     onOpened: event(),
     onClosed: event(),
   });
@@ -273,6 +274,35 @@
       }
     };
     hold();
+  }
+
+  // A click on a side-panel extension's button fires `action.onClicked` (see the UI's `open_extension`). As in Chrome,
+  // the panel opens when the extension asked with `setPanelBehavior`; here also when it doesn't listen itself, since it
+  // may have asked only at install, which isn't kept across launches. WebKit's events have no `hasListeners`, so
+  // `patch_pages` points the extension's `chrome.action.` at this wrapper, which counts its listeners.
+  // shortcut: listeners added through an alias (`const { action } = chrome`, webextension-polyfill) go uncounted, so the panel opens beside them.
+  if (chrome.action && chrome.action.onClicked) {
+    const clicked = chrome.action.onClicked;
+    const own = new Set();
+    g.nxAction = extend(chrome.action, {}, {
+      onClicked: {
+        addListener: (fn) => {
+          own.add(fn);
+          clicked.addListener(fn);
+        },
+        removeListener: (fn) => {
+          own.delete(fn);
+          clicked.removeListener(fn);
+        },
+        hasListener: (fn) => clicked.hasListener(fn),
+        hasListeners: () => own.size > 0,
+      },
+    });
+    if ((isServiceWorker || isBackgroundPage) && !hasPopup) {
+      clicked.addListener(() => {
+        if (panelBehavior.openPanelOnActionClick || own.size === 0) openPanel().catch(() => {});
+      });
+    }
   }
 
   // No `chrome.offscreen` stub: extensions route core features through it once it exists
