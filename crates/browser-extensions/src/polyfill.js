@@ -698,6 +698,38 @@
       if (!reply || reply.error) throw new Error((reply && reply.error) || "NxBrowser did not answer");
       return reply;
     });
+  // Rows of the browser's own data (see `Model::extension_data`), of this profile only. None where the app can't
+  // answer, as before it could, so a background that reads at startup keeps running.
+  const rows = async (query) => {
+    try {
+      return (await app({ query })).rows || [];
+    } catch (_) {
+      return [];
+    }
+  };
+  const downloadItem = (row) => {
+    const state = row.status === "done" ? "complete" : row.status === "running" ? "in_progress" : "interrupted";
+    const size = state === "complete" ? row.size : -1;
+    return {
+      id: row.id,
+      url: row.url,
+      finalUrl: row.url,
+      referrer: "",
+      filename: row.path,
+      incognito: false,
+      danger: "safe",
+      mime: "",
+      startTime: new Date(row.at * 1000).toISOString(),
+      state,
+      paused: false,
+      canResume: false,
+      error: state === "interrupted" ? "FILE_FAILED" : undefined,
+      bytesReceived: Math.max(size, 0),
+      totalBytes: size,
+      fileSize: size,
+      exists: row.exists,
+    };
+  };
   api("downloads", "downloads", {
     download: method(async (options) => {
       let url = String((options && options.url) || "");
@@ -708,7 +740,16 @@
       }
       return (await app({ download: { url, filename: (options && options.filename) || "" } })).id;
     }),
-    search: empty([]),
+    // Newest first. Fields of the query that downloads have must match; `query.query`'s words must be in the URL or file.
+    // shortcut: ids here are the browser's own, not the ones `download` answered with; map them if an extension tracks its downloads.
+    search: method(async (query = {}) => {
+      const words = [].concat(query.query || []).map((word) => String(word).toLowerCase());
+      return (await rows({ kind: "downloads" }))
+        .map(downloadItem)
+        .filter((item) => Object.keys(query).every((key) => !(key in item) || item[key] === query[key]))
+        .filter((item) => words.every((word) => `${item.url} ${item.filename}`.toLowerCase().includes(word)))
+        .slice(0, query.limit || undefined);
+    }),
     erase: empty([]),
     setShelfEnabled: empty(undefined),
     setUiOptions: empty(undefined),
@@ -721,38 +762,78 @@
     FilenameConflictAction: names,
   });
 
-  const root = () => ({
-    id: "0",
-    title: "",
-    children: [
-      { id: "1", parentId: "0", index: 0, title: "Bookmarks bar", children: [] },
-      { id: "2", parentId: "0", index: 1, title: "Other bookmarks", children: [] },
-    ],
-  });
-  const bookmark = (id) => {
-    const node = [root(), ...root().children].find((candidate) => candidate.id === String(id));
+  // The browser's bookmarks are flat: the pinned ones (the new tab page's tiles) stand for the bookmarks bar.
+  const bookmarkTree = async () => {
+    const folders = [
+      { id: "1", parentId: "0", index: 0, title: "Bookmarks bar", dateAdded: 0, children: [] },
+      { id: "2", parentId: "0", index: 1, title: "Other bookmarks", dateAdded: 0, children: [] },
+    ];
+    for (const row of await rows({ kind: "bookmarks" })) {
+      const folder = folders[row.pinned ? 0 : 1];
+      folder.children.push({ id: row.id, parentId: folder.id, index: folder.children.length, title: row.title, url: row.url, dateAdded: row.added * 1000 });
+    }
+    return { id: "0", title: "", dateAdded: 0, children: folders };
+  };
+  const allBookmarks = async () => {
+    const root = await bookmarkTree();
+    return [root, ...root.children, ...root.children.flatMap((folder) => folder.children)];
+  };
+  const findBookmark = (nodes, id) => {
+    const node = nodes.find((candidate) => candidate.id === String(id));
     if (!node) throw new Error("Can't find bookmark for id.");
     return node;
   };
+  const leaf = ({ children, ...node }) => node;
+  const urls = async () => (await allBookmarks()).filter((node) => node.url);
   api("bookmarks", "bookmarks", {
-    getTree: method(() => [root()]),
-    getSubTree: method((id) => [bookmark(id)]),
-    getChildren: method((id) => bookmark(id).children.map(({ children, ...node }) => node)),
-    get: method((ids) => [].concat(ids).map((id) => ({ ...bookmark(id), children: undefined }))),
-    getRecent: empty([]),
-    search: empty([]),
+    getTree: method(async () => [await bookmarkTree()]),
+    getSubTree: method(async (id) => [findBookmark(await allBookmarks(), id)]),
+    getChildren: method(async (id) => (findBookmark(await allBookmarks(), id).children || []).map(leaf)),
+    get: method(async (ids) => {
+      const nodes = await allBookmarks();
+      return [].concat(ids).map((id) => leaf(findBookmark(nodes, id)));
+    }),
+    getRecent: method(async (count) => (await urls()).sort((a, b) => b.dateAdded - a.dateAdded).slice(0, count)),
+    search: method(async (query) => {
+      const { query: text = "", url, title } = typeof query === "string" ? { query } : query || {};
+      const words = String(text).toLowerCase().split(/\s+/).filter(Boolean);
+      const found = (node) => words.every((word) => `${node.title} ${node.url}`.toLowerCase().includes(word));
+      return (await urls()).filter((node) => (url === undefined || node.url === url) && (title === undefined || node.title === title) && found(node));
+    }),
     ...fails("bookmarks", "create", "move", "update", "remove", "removeTree"),
     ...events("onCreated", "onRemoved", "onChanged", "onMoved", "onChildrenReordered", "onImportBegan", "onImportEnded"),
   });
   api("history", "history", {
-    search: empty([]),
-    getVisits: empty([]),
+    // Chrome's defaults: the last 24 hours, at most 100 results; a limit of 0 means none.
+    search: method(async (query = {}) => {
+      const end = query.endTime === undefined ? Date.now() : Number(query.endTime);
+      const start = query.startTime === undefined ? Date.now() - 24 * 3600 * 1000 : Number(query.startTime);
+      const max = query.maxResults === undefined ? 100 : query.maxResults || -1;
+      const found = await rows({ kind: "history", text: String(query.text || ""), start: Math.floor(start / 1000), end: Math.floor(end / 1000), max });
+      return found.map((row) => ({ id: String(row.id), url: row.url, title: row.title, lastVisitTime: row.last * 1000, visitCount: row.visits, typedCount: 0 }));
+    }),
+    getVisits: method(async (details = {}) => {
+      const visits = await rows({ kind: "visits", url: String(details.url || "") });
+      return visits.map((row) => ({ id: String(visits[0].id), visitId: String(row.id), visitTime: row.at * 1000, referringVisitId: "0", transition: "link", isLocal: true }));
+    }),
     ...fails("history", "addUrl", "deleteUrl", "deleteRange", "deleteAll"),
     ...events("onVisited", "onVisitRemoved"),
     TransitionType: names,
   });
-  api("topSites", "topSites", { get: empty([]) });
-  api("sessions", "sessions", { getRecentlyClosed: empty([]), getDevices: empty([]), ...fails("sessions", "restore"), ...events("onChanged"), MAX_SESSION_RESULTS: 25 });
+  api("topSites", "topSites", { get: method(async () => (await rows({ kind: "topSites" })).map(({ url, title }) => ({ url, title }))) });
+  api("sessions", "sessions", {
+    // Closed tabs only, newest first: closed windows aren't kept, and none can be restored from here.
+    getRecentlyClosed: method(async (filter = {}) =>
+      (await rows({ kind: "closed" })).slice(0, (filter && filter.maxResults) || 25).map((row, index) => ({
+        lastModified: row.at,
+        tab: { sessionId: String(index), url: row.url, title: row.title, index: 0, windowId: -1, active: false, pinned: false, highlighted: false, incognito: false },
+      })),
+    ),
+    getDevices: empty([]),
+    ...fails("sessions", "restore"),
+    ...events("onChanged"),
+    MAX_SESSION_RESULTS: 25,
+  });
   api("readingList", "readingList", { query: empty([]), ...fails("readingList", "addEntry", "removeEntry", "updateEntry"), ...events("onEntryAdded", "onEntryRemoved", "onEntryUpdated") });
 
   // Spoken by the page's speech synthesis; a service worker has none.

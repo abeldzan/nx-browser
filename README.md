@@ -154,7 +154,7 @@ The original spec is in `plan.md`, and progress against it is tracked in `IMPLEM
 
 - **macOS only.** The engine sits behind a trait, but WebKit on macOS is the only backend so far.
 - **No passkeys.** WebAuthn in `WKWebView` needs an Apple entitlement that is only granted to paid developer accounts.
-- **Some extension APIs are stubs.** WebKit lacks `bookmarks`, `history`, `topSites`, `sessions`, `browsingData`, `proxy` and a few others; extensions that ask for them keep running, but reads come back empty and changes fail with an error.
+- **Some extension APIs are partial.** `bookmarks`, `history`, `topSites`, `sessions` and `downloads` can read the browser's data but not change it. `browsingData`, `proxy` and a few others are stubs: extensions that ask for them keep running, but reads come back empty and changes fail with an error.
 - Ad blocking only blocks network requests. It does not hide page elements.
 - The Web Inspector is Safari's (Develop menu). There is no in-app DevTools.
 

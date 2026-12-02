@@ -867,6 +867,18 @@ impl BrowserWindow {
                 self.ext_prompts.push((prompt, id, request));
                 self.popover = Some(Popover::Extensions);
             }
+            EngineEvent::ExtensionQuery { query, store, request } => {
+                let answer = {
+                    let model = self.model.lock();
+                    let profile = model.profiles.iter().find(|profile| profile.data_store_id == store).map(|profile| profile.id.clone());
+                    let request = serde_json::from_str(&request).unwrap_or_default();
+                    match profile {
+                        Some(profile) => model.extension_data(&profile, &request).map(|data| data.to_string()).map_err(|error| format!("{error:#}")),
+                        None => Err("This profile is gone.".into()),
+                    }
+                };
+                self.engine.extensions().answer_query(query, answer);
+            }
             EngineEvent::ActivateTab { tab_id } => self.focus_window(&tab_id),
             EngineEvent::CloseTab { tab_id } => self.close_tabs(vec![tab_id]),
             EngineEvent::LinkDrag { at } => {

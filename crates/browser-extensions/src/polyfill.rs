@@ -35,9 +35,11 @@ pub fn patch_missing_apis(dir: &Path) -> anyhow::Result<()> {
             }
         }
     }
-    // The polyfill's `chrome.downloads` reaches the app through native messaging, which WebKit only opens with this permission.
+    // The polyfill's `chrome.downloads`, `bookmarks`, `history`, `topSites` and `sessions` reach the app through native
+    // messaging, which WebKit only opens with this permission.
     let asks = |key: &str, permission: &str| manifest[key].as_array().is_some_and(|list| list.iter().any(|entry| entry == permission));
-    if (asks("permissions", "downloads") || asks("optional_permissions", "downloads")) && !asks("permissions", "nativeMessaging") {
+    let bridged = ["downloads", "bookmarks", "history", "topSites", "sessions"].iter().any(|api| asks("permissions", api) || asks("optional_permissions", api));
+    if bridged && !asks("permissions", "nativeMessaging") {
         match manifest.get_mut("permissions").and_then(Value::as_array_mut) {
             Some(permissions) => permissions.push("nativeMessaging".into()),
             None => manifest["permissions"] = serde_json::json!(["nativeMessaging"]),
@@ -215,6 +217,10 @@ mod tests {
         patch_missing_apis(&dir).unwrap();
         let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["background"], serde_json::json!({ "page": "bg.html" }), "a background page stays as it was");
+        std::fs::write(dir.join("manifest.json"), r#"{"permissions":["history","tabs"]}"#).unwrap();
+        patch_missing_apis(&dir).unwrap();
+        let manifest: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["permissions"], serde_json::json!(["history", "tabs", "nativeMessaging"]), "history reads cross the bridge too");
         let _ = std::fs::remove_dir_all(dir);
     }
 

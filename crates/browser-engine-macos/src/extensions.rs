@@ -372,6 +372,18 @@ impl Extensions {
         contexts.iter().find_map(|(_, context)| url_string(unsafe { context.overrideNewTabPageURL() }))
     }
 
+    /// Answers an `EngineEvent::ExtensionQuery` with the JSON the polyfill reads, or an error it throws.
+    pub fn answer_query(&self, query: u64, answer: Result<String, String>) {
+        let Some(reply) = NATIVE_REPLIES.with_borrow_mut(|replies| replies.remove(&query)) else {
+            return;
+        };
+        match answer.map(|json| from_json(json.as_bytes())) {
+            Ok(Some(answer)) => reply.call((Retained::as_ptr(&answer) as *mut _, std::ptr::null_mut())),
+            Ok(None) => reply_error(&reply, "NxBrowser gave an unreadable answer."),
+            Err(error) => reply_error(&reply, &error),
+        }
+    }
+
     pub fn answer_prompt(&self, prompt: u64, allow: bool) {
         let Some((store, id, prompt)) = self.0.borrow_mut().prompts.remove(&prompt) else {
             return;
@@ -1426,6 +1438,12 @@ const APP_BRIDGE: &str = "nxbrowser";
 /// profile's cookies and saved where the browser's own downloads go; the reply carries its id.
 fn app_message(shared: &Weak<RefCell<State>>, store: &str, id: &str, json: &[u8], reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
     let request = serde_json::from_slice::<serde_json::Value>(json).unwrap_or_default();
+    if let Some(query) = request.get("query") {
+        return app_query(shared, store, id, query, reply);
+    }
+    if !may(shared, store, id, "downloads") {
+        return reply_error(reply, "Missing the \"downloads\" permission.");
+    }
     let download = &request["download"];
     // Web and data URLs and the extension's own files; never local files or other extensions'.
     let own = format!("{SCHEME}{id}/");
@@ -1454,6 +1472,38 @@ fn app_message(shared: &Weak<RefCell<State>>, store: &str, id: &str, json: &[u8]
             reply.call((Retained::as_ptr(&answer) as *mut _, std::ptr::null_mut()));
         }
     });
+}
+
+/// `{ query: { kind, … } }`: the polyfill reading the browser's bookmarks, history, closed tabs or downloads, which the
+/// UI answers (`answer_query`) from this profile's data.
+fn app_query(shared: &Weak<RefCell<State>>, store: &str, id: &str, query: &serde_json::Value, reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+    let permission = match query["kind"].as_str().unwrap_or_default() {
+        "bookmarks" => "bookmarks",
+        "history" | "visits" => "history",
+        "topSites" => "topSites",
+        "closed" => "sessions",
+        "downloads" => "downloads",
+        _ => return reply_error(reply, "Unknown request."),
+    };
+    if !may(shared, store, id, permission) {
+        return reply_error(reply, &format!("Missing the \"{permission}\" permission."));
+    }
+    let Some(shared) = shared.upgrade() else {
+        return reply_error(reply, "NxBrowser is closing.");
+    };
+    let key = NEXT_NATIVE.with(|next| next.replace(next.get() + 1));
+    NATIVE_REPLIES.with_borrow_mut(|replies| replies.insert(key, reply.copy()));
+    let _ = shared.borrow().events.send(EngineEvent::ExtensionQuery { query: key, store: store.to_string(), request: query.to_string() });
+}
+
+/// Whether extension `id` in data store `store` holds `permission`. Any extension with `nativeMessaging` can reach the
+/// app bridge, so each request checks the permission its Chrome API needs.
+fn may(shared: &Weak<RefCell<State>>, store: &str, id: &str, permission: &str) -> bool {
+    let Some(shared) = shared.upgrade() else {
+        return false;
+    };
+    let context = shared.borrow().profiles.get(store).and_then(|profile| profile.contexts.get(id).cloned());
+    context.is_some_and(|context| unsafe { context.hasPermission(&NSString::from_str(permission)) })
 }
 
 /// A host process behind a `connectNative` port; messages for it go to its writer thread.

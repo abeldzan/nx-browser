@@ -130,6 +130,13 @@ pub enum EngineEvent {
         id: String,
         request: String,
     },
+    /// An extension running in data store `store` reads the browser's data (`chrome.bookmarks`, `history`, …) as JSON
+    /// `request`, its permission for that already checked; answer with `Extensions::answer_query`.
+    ExtensionQuery {
+        query: u64,
+        store: String,
+        request: String,
+    },
     ActivateTab {
         tab_id: String,
     },

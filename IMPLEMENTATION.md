@@ -52,6 +52,7 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 - [x] Runtime `action.setIcon` and `action.disable` on the title bar buttons
 - [x] Native messaging (`runtime.sendNativeMessage`/`connectNative`) through Chrome's host manifests; `chrome.downloads.download` through the same bridge into the app
 - [x] Stubs for the Chrome namespaces WebKit lacks (bookmarks, history, sessions, tts, browsingData, proxy…), only for extensions that ask for them
+- [x] `bookmarks`, `history`, `topSites`, `sessions.getRecentlyClosed` and `downloads.search` read the browser's own data, of the extension's profile only and only with the matching permission; changes still fail
 - [x] Extension new tab pages (`chrome_url_overrides.newtab`); `.crx` installs from disk (under an id from their path: the header id is unverified)
 - [x] Action button right-click menu (`contexts: ["action"]`), `setTitle` tooltips, and `openPanelOnActionClick` (a side-panel button fires `action.onClicked`; the panel opens when the extension asked for it or doesn't listen)
 
