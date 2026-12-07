@@ -77,6 +77,15 @@ pub struct Bookmark {
     pub pinned: bool,
 }
 
+struct ClosedTab {
+    session: String,
+    url: String,
+    title: String,
+    layout: String,
+    /// When it closed, in seconds.
+    at: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
     pub id: String,
@@ -151,6 +160,8 @@ pub struct BundleTab {
 pub struct BundleBookmark {
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -178,9 +189,9 @@ pub struct Model {
     pub settings: Settings,
     background_since: Vec<(String, i64)>,
     effects: Vec<Effect>,
-    /// Recently closed tabs as (session, url, layout), newest last.
+    /// Recently closed tabs, newest last.
     // shortcut: in-memory only, lost on quit; persist to SQLite if users want it across restarts.
-    closed: Vec<(String, String, String)>,
+    closed: Vec<ClosedTab>,
     /// Extension lists of inactive profiles, so flipping profiles (a detached window's every lock) skips SQLite.
     ext_cache: HashMap<String, Vec<ExtensionRecord>>,
     /// Last history and suggestion answers; render asks the same LIKE scan every frame while a list is open.
@@ -238,6 +249,8 @@ impl Model {
             vault_key: None,
         };
         model.reload()?;
+        // Downloads still running when the last run ended were cut off; they'd otherwise sit at "Interrupted" forever.
+        model.storage.execute("UPDATE downloads SET status = 'error: Stopped when NxBrowser quit' WHERE status = 'running'", params![])?;
         // A private profile left by the last run (quit or crash) has nothing worth keeping.
         let leftover: Vec<String> = model.profiles.iter().filter(|p| p.is_private()).map(|p| p.id.clone()).collect();
         for id in &leftover {
@@ -386,6 +399,23 @@ impl Model {
         Ok(())
     }
 
+    /// Moves a space to `index` among the active profile's spaces.
+    pub fn move_session(&mut self, id: &str, index: usize) -> anyhow::Result<()> {
+        let mut ids: Vec<String> = self.profile_sessions().iter().map(|session| session.id.clone()).collect();
+        let Some(from) = ids.iter().position(|existing| existing == id) else {
+            return Ok(());
+        };
+        let moved = ids.remove(from);
+        ids.insert(index.min(ids.len()), moved);
+        let tx = self.storage.conn().unchecked_transaction()?;
+        for (position, id) in ids.iter().enumerate() {
+            self.storage.execute("UPDATE sessions SET position = ?1 WHERE id = ?2", params![position as i64, id])?;
+        }
+        tx.commit()?;
+        self.reload()?;
+        Ok(())
+    }
+
     /// Moves a tab to `index` in its space's tab order.
     pub fn move_tab(&mut self, id: &str, index: usize) -> anyhow::Result<()> {
         let mut ids: Vec<String> = self.session_tabs().iter().map(|tab| tab.id.clone()).collect();
@@ -404,6 +434,26 @@ impl Model {
     }
 
     /// Clears the active profile's history and/or download list.
+    /// Removes every visit to `url` from the active profile's history.
+    pub fn delete_history_url(&self, url: &str) -> anyhow::Result<()> {
+        self.storage.execute("DELETE FROM history WHERE profile_id = ?1 AND url = ?2", params![self.active_profile_id, url])?;
+        Ok(())
+    }
+
+    /// Removes every visit to a page on `host` (with or without `www.`) from the active profile's history.
+    pub fn delete_history_site(&self, host: &str) -> anyhow::Result<()> {
+        let host = host.trim_start_matches("www.");
+        // `substr` rather than LIKE: a host's `_` would match any character.
+        self.storage.execute(
+            "DELETE FROM history WHERE profile_id = ?1 AND EXISTS (
+                SELECT 1 FROM (SELECT substr(url, instr(url, '://') + 3) AS rest) WHERE
+                rest = ?2 OR rest = 'www.' || ?2 OR substr(rest, 1, length(?2) + 1) IN (?2 || '/', ?2 || '?', ?2 || '#')
+                OR substr(rest, 1, length(?2) + 5) IN ('www.' || ?2 || '/', 'www.' || ?2 || '?', 'www.' || ?2 || '#'))",
+            params![self.active_profile_id, host],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_data(&self, history: bool, downloads: bool) -> anyhow::Result<()> {
         if history {
             self.storage.execute("DELETE FROM history WHERE profile_id = ?1", params![self.active_profile_id])?;
@@ -559,13 +609,14 @@ impl Model {
         if siblings.len() <= 1 || !siblings.iter().any(|id| id == session_id) {
             return Ok(());
         }
-        for tab in self.tabs.iter().filter(|tab| tab.session_id == session_id) {
-            self.effects.push(Effect::CloseTab { tab_id: tab.id.clone() });
-        }
         let tx = self.storage.conn().unchecked_transaction()?;
         self.storage.execute("DELETE FROM tabs WHERE session_id = ?1", params![session_id])?;
         self.storage.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
         tx.commit()?;
+        // Only once the rows are gone: closed on screen but kept in the database, the tabs would come back at launch.
+        for tab in self.tabs.iter().filter(|tab| tab.session_id == session_id) {
+            self.effects.push(Effect::CloseTab { tab_id: tab.id.clone() });
+        }
         if self.active_session_id == session_id {
             let index = siblings.iter().position(|id| id == session_id).unwrap_or(0);
             let next = siblings.iter().filter(|id| *id != session_id).nth(index.saturating_sub(1)).cloned().unwrap_or_default();
@@ -663,7 +714,7 @@ impl Model {
         }
         let remaining = self.session_tabs().len();
         if tab.url != "nxbrowser://home" && !tab.url.is_empty() {
-            self.closed.push((tab.session_id.clone(), tab.url.clone(), tab.layout.clone()));
+            self.closed.push(ClosedTab { session: tab.session_id.clone(), url: tab.url.clone(), title: tab.title.clone(), layout: tab.layout.clone(), at: now_secs() });
             if self.closed.len() > 20 {
                 self.closed.remove(0);
             }
@@ -693,17 +744,15 @@ impl Model {
 
     /// This session's recently closed tab URLs, newest first.
     pub fn closed_urls(&self) -> Vec<String> {
-        self.closed.iter().rev().filter(|(session, ..)| *session == self.active_session_id).map(|(_, url, _)| url.clone()).collect()
+        self.closed.iter().rev().filter(|closed| closed.session == self.active_session_id).map(|closed| closed.url.clone()).collect()
     }
 
     /// Like `reopen_closed`, limited to the newest closed tab with `url` when given.
     pub fn reopen_closed_url(&mut self, url: Option<&str>) -> anyhow::Result<Option<String>> {
-        let Some(index) = self.closed.iter().rposition(|(session, closed, _)| {
-            *session == self.active_session_id && url.is_none_or(|url| url == closed)
-        }) else {
+        let Some(index) = self.closed.iter().rposition(|closed| closed.session == self.active_session_id && url.is_none_or(|url| url == closed.url)) else {
             return Ok(None);
         };
-        let (_, url, layout) = self.closed.remove(index);
+        let ClosedTab { url, layout, .. } = self.closed.remove(index);
         let id = self.create_tab(&url)?;
         self.set_tab_layout(&id, &layout)?;
         Ok(Some(id))
@@ -1047,6 +1096,19 @@ impl Model {
         Ok(())
     }
 
+    /// Sites the user chose "Never" for, A to Z.
+    pub fn never_save_sites(&self, profile_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut stmt = self.storage.conn().prepare_cached("SELECT origin FROM password_never WHERE profile_id = ?1 ORDER BY origin")?;
+        let rows = stmt.query_map(params![profile_id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Undoes `never_save`: the site may offer to save passwords again.
+    pub fn allow_save(&self, profile_id: &str, origin: &str) -> anyhow::Result<()> {
+        self.storage.execute("DELETE FROM password_never WHERE profile_id = ?1 AND origin = ?2", params![profile_id, origin])?;
+        Ok(())
+    }
+
     pub fn is_never_save(&self, profile_id: &str, origin: &str) -> anyhow::Result<bool> {
         Ok(self
             .storage
@@ -1165,12 +1227,78 @@ impl Model {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Rows of the browser's data for an extension running in `profile_id`, for the API polyfill to shape into
+    /// Chrome's objects; `request.kind` is `bookmarks`, `history` (`text`, `start`, `end`, `max`), `topSites`, `visits`
+    /// (`url`), `closed` or `downloads`. Only that profile's rows, whichever profile the UI shows. Times in seconds.
+    pub fn extension_data(&self, profile_id: &str, request: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
+        use serde_json::json;
+        let conn = self.storage.conn();
+        let kind = request["kind"].as_str().unwrap_or_default();
+        let rows = match kind {
+            "bookmarks" => {
+                let mut stmt = conn.prepare_cached("SELECT id, url, title, created_at, pinned FROM bookmarks WHERE profile_id = ?1 ORDER BY created_at DESC")?;
+                let rows = stmt.query_map(params![profile_id], |row| {
+                    Ok(json!({ "id": row.get::<_, String>(0)?, "url": row.get::<_, String>(1)?, "title": row.get::<_, String>(2)?, "added": row.get::<_, i64>(3)?, "pinned": row.get::<_, bool>(4)? }))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+            "history" | "topSites" => {
+                let top = kind == "topSites";
+                let (text, start, end, max) = if top {
+                    ("", 0, i64::MAX, 10)
+                } else {
+                    (request["text"].as_str().unwrap_or_default(), request["start"].as_i64().unwrap_or(0), request["end"].as_i64().unwrap_or(i64::MAX), request["max"].as_i64().unwrap_or(100))
+                };
+                // One row per URL, its id that of its first visit. MAX(visited_at) is the only min/max aggregate,
+                // so SQLite takes `title` from the latest visit.
+                let order = if top { "COUNT(*)" } else { "MAX(visited_at)" };
+                let mut stmt = conn.prepare_cached(&format!(
+                    "SELECT (SELECT MIN(id) FROM history first WHERE first.profile_id = ?1 AND first.url = history.url), url, title, MAX(visited_at), COUNT(*)
+                     FROM history WHERE profile_id = ?1 AND visited_at BETWEEN ?2 AND ?3 AND (url LIKE ?4 ESCAPE '\\' OR title LIKE ?4 ESCAPE '\\')
+                     GROUP BY url ORDER BY {order} DESC LIMIT ?5"
+                ))?;
+                let rows = stmt.query_map(params![profile_id, start, end, like_pattern(text.trim()), max], |row| {
+                    Ok(json!({ "id": row.get::<_, i64>(0)?, "url": row.get::<_, String>(1)?, "title": row.get::<_, String>(2)?, "last": row.get::<_, i64>(3)?, "visits": row.get::<_, i64>(4)? }))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+            "visits" => {
+                let mut stmt = conn.prepare_cached("SELECT id, visited_at FROM history WHERE profile_id = ?1 AND url = ?2 ORDER BY visited_at")?;
+                let rows = stmt.query_map(params![profile_id, request["url"].as_str().unwrap_or_default()], |row| {
+                    Ok(json!({ "id": row.get::<_, i64>(0)?, "at": row.get::<_, i64>(1)? }))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+            "closed" => {
+                let ours = |session: &str| self.sessions.iter().any(|candidate| candidate.id == session && candidate.profile_id == profile_id);
+                self.closed.iter().rev().filter(|closed| ours(&closed.session)).map(|closed| json!({ "url": closed.url, "title": closed.title, "at": closed.at })).collect()
+            }
+            "downloads" => {
+                // Chrome's download ids are numbers; the row id is one, and stays put.
+                let mut stmt = conn.prepare_cached("SELECT rowid, url, path, status, created_at FROM downloads WHERE profile_id = ?1 ORDER BY created_at DESC")?;
+                let rows = stmt.query_map(params![profile_id], |row| {
+                    let path = row.get::<_, String>(2)?;
+                    let size = std::fs::metadata(&path).ok().map(|meta| meta.len());
+                    Ok(json!({ "id": row.get::<_, i64>(0)?, "url": row.get::<_, String>(1)?, "path": path, "status": row.get::<_, String>(3)?, "at": row.get::<_, i64>(4)?, "exists": size.is_some(), "size": size.unwrap_or(0) }))
+                })?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            }
+            _ => anyhow::bail!("unknown request {kind:?}"),
+        };
+        Ok(json!({ "rows": rows }))
+    }
+
     /// Removes finished and failed downloads from the active profile's list; running ones stay.
     pub fn clear_finished_downloads(&self) -> anyhow::Result<()> {
         self.storage.execute(
             "DELETE FROM downloads WHERE profile_id = ?1 AND status != 'running'",
             params![self.active_profile_id],
         )?;
+        Ok(())
+    }
+
+    pub fn remove_download(&self, id: &str) -> anyhow::Result<()> {
+        self.storage.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1305,6 +1433,7 @@ impl Model {
     /// Leaves out saved passwords on purpose: the bundle is plain JSON. They leave only through the CSV export.
     pub fn export_active(&self) -> anyhow::Result<ProfileBundle> {
         let profile = self.active_profile().context("no profile")?;
+        // shortcut: only the active space's tabs; the bundle has no spaces yet, add them if users export multi-space profiles.
         let tabs = self
             .session_tabs()
             .into_iter()
@@ -1317,17 +1446,15 @@ impl Model {
         let bookmarks = self
             .bookmarks()?
             .into_iter()
-            .map(|item| BundleBookmark { url: item.url, title: item.title })
+            .map(|item| BundleBookmark { url: item.url, title: item.title, pinned: item.pinned })
             .collect();
+        // All of it, not `history()`: that is the newest 40 for the panels.
         let history = self
-            .history()?
-            .into_iter()
-            .map(|item| BundleHistory {
-                url: item.url,
-                title: item.title,
-                visited_at: item.visited_at,
-            })
-            .collect();
+            .storage
+            .conn()
+            .prepare_cached("SELECT url, title, visited_at FROM history WHERE profile_id = ?1 ORDER BY visited_at")?
+            .query_map(params![profile.id], |row| Ok(BundleHistory { url: row.get(0)?, title: row.get(1)?, visited_at: row.get(2)? }))?
+            .collect::<Result<Vec<_>, _>>()?;
         let permissions = self
             .permissions_map()?
             .into_iter()
@@ -1380,8 +1507,8 @@ impl Model {
         }
         for bookmark in bundle.bookmarks {
             self.storage.execute(
-                "INSERT INTO bookmarks (id, profile_id, url, title, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![Uuid::new_v4().to_string(), id, bookmark.url, bookmark.title, now_secs()],
+                "INSERT INTO bookmarks (id, profile_id, url, title, created_at, pinned) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![Uuid::new_v4().to_string(), id, bookmark.url, bookmark.title, now_secs(), bookmark.pinned],
             )?;
         }
         for entry in bundle.history {
@@ -1481,7 +1608,7 @@ impl Model {
             params![profile_id],
         )?;
         self.storage.execute(
-            "INSERT INTO sessions (id, profile_id, name, active) VALUES (?1, ?2, ?3, 1)",
+            "INSERT INTO sessions (id, profile_id, name, active, position) VALUES (?1, ?2, ?3, 1, (SELECT COALESCE(MAX(position), -1) + 1 FROM sessions))",
             params![id, profile_id, name],
         )?;
         Ok(id)
@@ -1644,7 +1771,7 @@ fn query_profiles(storage: &Storage) -> anyhow::Result<Vec<Profile>> {
 fn query_sessions(storage: &Storage) -> anyhow::Result<Vec<Session>> {
     let mut stmt = storage
         .conn()
-        .prepare_cached("SELECT id, profile_id, name, active, free FROM sessions")?;
+        .prepare_cached("SELECT id, profile_id, name, active, free FROM sessions ORDER BY position, rowid")?;
     let rows = stmt.query_map([], |row| {
         Ok(Session {
             id: row.get(0)?,
@@ -1722,6 +1849,66 @@ mod tests {
     }
 
     #[test]
+    fn extension_data_is_the_asking_profiles_only() {
+        let mut model = Model::open(Storage::open_in_memory().unwrap()).unwrap();
+        let home = model.active_profile_id.clone();
+        let now = now_secs();
+        visit_at(&model, "https://a.example/", "Old A", now - 100);
+        visit_at(&model, "https://a.example/", "A", now - 10);
+        visit_at(&model, "https://b.example/", "B", now - 5);
+        model.save_bookmark(None, "https://pinned.example/", "Pinned", true).unwrap();
+        model.add_download("d1", "https://a.example/f.zip", "/nonexistent/f.zip").unwrap();
+        let tab = model.create_tab("https://closed.example/").unwrap();
+        model.close_tab(&tab).unwrap();
+        model.create_profile("Work").unwrap();
+        visit_at(&model, "https://work.example/", "Work", now);
+        model.save_bookmark(None, "https://work.example/", "Work", false).unwrap();
+
+        let rows = |profile: &str, request: serde_json::Value| model.extension_data(profile, &request).unwrap()["rows"].as_array().unwrap().clone();
+        let history = rows(&home, serde_json::json!({ "kind": "history", "text": "" }));
+        let urls = history.iter().map(|row| row["url"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(urls, ["https://b.example/", "https://a.example/"], "one row per URL, newest first, no other profile's");
+        assert_eq!((history[1]["title"].as_str(), history[1]["visits"].as_i64()), (Some("A"), Some(2)), "latest title, every visit");
+        let windowed = rows(&home, serde_json::json!({ "kind": "history", "text": "a.ex", "start": now - 50, "end": now }));
+        assert_eq!((windowed.len(), windowed[0]["visits"].as_i64()), (1, Some(1)));
+        assert_eq!(rows(&home, serde_json::json!({ "kind": "topSites" }))[0]["url"], "https://a.example/", "most visited first");
+        let visits = rows(&home, serde_json::json!({ "kind": "visits", "url": "https://a.example/" }));
+        assert_eq!(visits.len(), 2);
+        assert_eq!(visits[0]["id"], history[1]["id"], "a URL's id is its first visit's");
+        let bookmarks = rows(&home, serde_json::json!({ "kind": "bookmarks" }));
+        assert_eq!((bookmarks.len(), bookmarks[0]["pinned"].as_bool()), (1, Some(true)));
+        let closed = rows(&home, serde_json::json!({ "kind": "closed" }));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0]["url"], "https://closed.example/");
+        let downloads = rows(&home, serde_json::json!({ "kind": "downloads" }));
+        assert!(downloads[0]["id"].is_i64() && downloads[0]["exists"] == false);
+
+        let work = model.active_profile_id.clone();
+        assert_eq!(rows(&work, serde_json::json!({ "kind": "history" })).len(), 1);
+        assert!(rows(&work, serde_json::json!({ "kind": "closed" })).is_empty() && rows(&work, serde_json::json!({ "kind": "downloads" })).is_empty());
+        assert!(model.extension_data(&work, &serde_json::json!({ "kind": "passwords" })).is_err());
+    }
+
+    #[test]
+    fn export_keeps_all_history_and_pinned_bookmarks() {
+        let mut model = Model::open(Storage::open_in_memory().unwrap()).unwrap();
+        let now = now_secs();
+        for n in 0..100 {
+            visit_at(&model, &format!("https://example.com/{n}"), "Page", now - n);
+        }
+        model.save_bookmark(None, "https://pinned.example/", "Pinned", true).unwrap();
+        let bundle: ProfileBundle = serde_json::from_str(&serde_json::to_string(&model.export_active().unwrap()).unwrap()).unwrap();
+        assert_eq!(bundle.history.len(), 100);
+        model.import_bundle(bundle).unwrap();
+        let count: i64 = model.storage.conn().query_row("SELECT COUNT(*) FROM history WHERE profile_id = ?1", params![model.active_profile_id], |row| row.get(0)).unwrap();
+        assert_eq!(count, 100);
+        assert!(model.bookmarks().unwrap().iter().any(|b| b.url == "https://pinned.example/" && b.pinned));
+        // Bundles from before `pinned` still load.
+        let old = r#"{"profile":{"name":"Old","data_store_id":"x"},"tabs":[],"bookmarks":[{"url":"https://a/","title":"A"}],"history":[],"permissions":[]}"#;
+        assert!(!serde_json::from_str::<ProfileBundle>(old).unwrap().bookmarks[0].pinned);
+    }
+
+    #[test]
     fn two_profiles_keep_separate_ids_and_restore() {
         let mut model = Model::open(Storage::open_in_memory().unwrap()).unwrap();
         let first = model.active_profile().unwrap().data_store_id.clone();
@@ -1786,6 +1973,20 @@ mod tests {
         model.move_tab(&ids[0], 2).unwrap();
         let order = model.session_tabs().iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
         assert_eq!(order, vec![ids[1].clone(), ids[2].clone(), ids[0].clone()]);
+    }
+
+    #[test]
+    fn moved_space_keeps_its_place_and_new_ones_go_last() {
+        let mut model = Model::open(Storage::open_in_memory().unwrap()).unwrap();
+        model.create_session().unwrap();
+        model.create_session().unwrap();
+        let ids = |model: &Model| model.profile_sessions().iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+        let before = ids(&model);
+        assert_eq!(before.len(), 3);
+        model.move_session(&before[2], 0).unwrap();
+        assert_eq!(ids(&model), vec![before[2].clone(), before[0].clone(), before[1].clone()]);
+        model.create_session().unwrap();
+        assert_eq!(ids(&model)[..3], [before[2].clone(), before[0].clone(), before[1].clone()]);
     }
 
     #[test]
@@ -2111,6 +2312,19 @@ mod tests {
                 params![model.active_profile_id, url, title, at],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn deleting_a_site_keeps_other_sites() {
+        let model = Model::open(Storage::open_in_memory().unwrap()).unwrap();
+        for url in ["https://a.com/", "https://www.a.com/x", "https://a.com?q", "https://a.company/", "https://b.com/a.com/"] {
+            visit_at(&model, url, "", 1);
+        }
+        model.delete_history_site("a.com").unwrap();
+        let left = model.search_history("", 10).unwrap().into_iter().map(|entry| entry.url).collect::<Vec<_>>();
+        assert_eq!(left.len(), 2, "{left:?}");
+        model.delete_history_url("https://a.company/").unwrap();
+        assert_eq!(model.search_history("", 10).unwrap().len(), 1);
     }
 
     #[test]

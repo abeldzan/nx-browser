@@ -2,7 +2,7 @@
 
 A fast, keyboard-first web browser for macOS, written in Rust.
 
-NxBrowser draws its interface with [GPUI](https://www.gpui.rs) (the GPU UI framework behind Zed) and renders pages with the system WebKit (`WKWebView`), the same engine as Safari. It runs Chrome Web Store extensions, keeps every profile fully isolated, tiles pages like a window manager, and has a real terminal built in.
+NxBrowser draws its interface with native AppKit controls and renders pages with the system WebKit (`WKWebView`), the same engine as Safari. It runs Chrome Web Store extensions, keeps every profile fully isolated, tiles pages like a window manager, and has a real terminal built in.
 
 > **Status:** early and moving fast. Expect rough edges. macOS only for now.
 
@@ -38,14 +38,15 @@ Apple Silicon, macOS 14 or newer. The app is ad-hoc signed, not notarized, so th
 Inspired by Arc, Vivaldi and Zen. You can:
 - search tabs, bookmarks, history, spaces, profiles, extensions and every action
 - narrow the search with scopes: `@tabs` / `%`, `@bookmarks` / `*`, `@history` / `^`, `@actions` / `>`, `@spaces`
-- flip settings in place (theme, compact mode, JavaScript, ad blocking…)
+- flip settings in place (theme, reduced motion, HTTPS-only, JavaScript, ad blocking)
 - do arithmetic with the built-in calculator: type `12*(3+4)` and the result is copied
 - search other sites with **bangs**: `!yt lofi`, `!gh gpui`, `!w rust`, `!mdn fetch`, `!crates serde`, `!claude …` and 20 more
 
 ### Extensions
-- **Chrome Web Store extensions run unmodified** on WebKit's native web extension runtime (the one Safari uses), MV2 and MV3. Install from the store page, by pasting a link or ID, or load an unpacked folder.
-- Popups open as native popovers. Options pages and side panels open as floating windows. Extensions can be pinned to the title bar.
+- **Chrome Web Store extensions run unmodified** on WebKit's native web extension runtime (the one Safari uses), MV2 and MV3. Install with the store page's own button (it reads **Add to NxBrowser**), by pasting a link or ID, or load a `.crx` file or unpacked folder from disk.
+- Popups open as native popovers. Options pages and side panels open as floating windows. Extensions can be pinned to the sidebar (the title bar in a torn-off window).
 - Extensions are enabled per profile, and so is their storage.
+- Native messaging works with the helpers desktop apps install for Chrome (password managers and the like), and extensions can replace the new tab page.
 
 ### Password manager
 - Offers to save and update passwords when you sign in, and autofills them later.
@@ -62,16 +63,17 @@ Inspired by Arc, Vivaldi and Zen. You can:
 - Address bar suggestions from history, bookmarks and your search engine (DuckDuckGo, Google, Bing, Brave, Startpage or Ecosia).
 - A new-tab page with your bookmarks and pinned and recently visited sites, plus history, bookmark and download panels.
 - Drag finished downloads straight from the downloads popover into a page or Finder.
+- ⌘-click or middle-click a link to open it in a background tab (add ⇧ to switch to it).
 - Find in page, per-site zoom, print, reopen closed tabs (⌘⇧T), HTML5 fullscreen.
 - Pages can be inspected from Safari's Develop menu (⌥⌘I).
 
 ### Performance
-- Pages are GPU-rendered through Metal. Embedded web views move in the same frame as the interface.
-- WebViews are created lazily, and background tabs are suspended after a configurable time and live-tab limit. Suspended tabs stay in the tab bar but use no memory until you open them again.
+- Native AppKit interface: web views are ordinary views in the window, so they move in the same frame as the interface.
+- WebViews are created lazily, and background tabs are suspended after a configurable time and live-tab limit (30 minutes and 12 tabs by default). Suspended tabs stay in the tab bar but use no memory until you open them again, and come back with their history and scroll position. Tabs you have typed into, or that are playing sound or using the camera, are never suspended.
 - Sessions are saved continuously, so a crash or restart brings every tab back.
 
 ### Make it yours
-- Light, dark or system theme, any accent color, comfortable or compact density, and reduced motion.
+- Light, dark or system theme, any accent color, and reduced motion (it also follows the macOS setting).
 - **Every shortcut can be rebound** in Settings → Shortcuts.
 
 ## Keyboard shortcuts
@@ -106,7 +108,7 @@ These are the defaults. All of them can be changed in Settings.
 
 Requirements:
 - macOS 14 or newer
-- Xcode with the Metal toolchain (GPUI compiles its shaders with it)
+- Xcode 26 or newer (`actool` compiles the app icon)
 - Rust. `rust-toolchain.toml` pins the version, so `rustup` installs it for you.
 
 ```bash
@@ -129,7 +131,7 @@ This produces an ad-hoc signed `NxBrowser.app` with the bundle ID `dev.nxbrowser
 ### Tests
 
 ```bash
-cargo test -p browser-core -p browser-extensions
+cargo test --workspace
 cargo run -p nxbrowser -- --self-test
 ```
 
@@ -140,13 +142,12 @@ cargo run -p nxbrowser -- --self-test
 | Crate | What it does |
 |---|---|
 | `crates/app` | The `nxbrowser` binary, `Info.plist` and app icon |
-| `crates/browser-ui` | The GPUI interface: windows, tiling, palette, settings, passwords, terminal |
+| `crates/browser-ui` | The interface logic: windows, tiling, palette, settings, passwords, terminal |
 | `crates/browser-core` | Platform-independent model: profiles, tabs, sessions, settings, URL handling, password crypto |
 | `crates/browser-engine` | The `WebEngine` trait and the shared shortcut table |
-| `crates/browser-engine-macos` | The WebKit implementation: `WKWebView`, extensions, downloads, Keychain |
+| `crates/browser-engine-macos` | The AppKit and WebKit side: native windows and controls, `WKWebView`, extensions, downloads, Keychain |
 | `crates/browser-extensions` | Manifest parsing, Chrome Web Store install and API polyfills |
 | `crates/browser-storage` | SQLite persistence |
-| `vendor/gpui-apple` | Patched GPUI macOS backend (synced Metal presents) |
 
 The original spec is in `plan.md`, and progress against it is tracked in `IMPLEMENTATION.md`.
 
@@ -154,7 +155,7 @@ The original spec is in `plan.md`, and progress against it is tracked in `IMPLEM
 
 - **macOS only.** The engine sits behind a trait, but WebKit on macOS is the only backend so far.
 - **No passkeys.** WebAuthn in `WKWebView` needs an Apple entitlement that is only granted to paid developer accounts.
-- **Some extension APIs are missing**: `chrome.contextMenus`, runtime `action.setIcon` / `setTitle`, and WebSockets from extension service workers. For example, Bitwarden's live sync falls back to periodic sync.
+- **Some extension APIs are partial.** `bookmarks`, `history`, `topSites`, `sessions` and `downloads` can read the browser's data but not change it. `browsingData`, `proxy` and a few others are stubs: extensions that ask for them keep running, but reads come back empty and changes fail with an error.
 - Ad blocking only blocks network requests. It does not hide page elements.
 - The Web Inspector is Safari's (Develop menu). There is no in-app DevTools.
 

@@ -1,6 +1,5 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 /// `dir/name`, or `name (2).ext` and up when that is taken: WebKit fails a download rather than overwrite.
 /// Only the name's last component counts, so a server's file name can't point outside `dir`.
@@ -18,7 +17,7 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
 
 /// Fetches a site icon into `dest` (written whole, then renamed, so readers never see a partial file).
 pub fn spawn_favicon(url: String, dest: PathBuf) {
-    runtime().spawn_blocking(move || {
+    std::thread::spawn(move || {
         let Ok(response) = ureq::get(&url).timeout(std::time::Duration::from_secs(10)).call() else {
             return;
         };
@@ -38,20 +37,19 @@ pub fn spawn_favicon(url: String, dest: PathBuf) {
     });
 }
 
-/// Fetches search-box completions from an OpenSearch suggest URL (`%s` = query); empty on any failure.
-pub fn fetch_suggestions(template: &str, query: &str) -> tokio::task::JoinHandle<Vec<String>> {
+/// Fetches search-box completions from an OpenSearch suggest URL (`%s` = query); empty on any failure. Blocks:
+/// call it off the main thread.
+pub fn fetch_suggestions(template: &str, query: &str) -> Vec<String> {
     let url = template.replace("%s", &crate::url::percent_encode(query));
-    runtime().spawn_blocking(move || {
-        let Ok(response) = ureq::get(&url).timeout(std::time::Duration::from_secs(3)).call() else {
-            return Vec::new();
-        };
-        let mut body = String::new();
-        // Remote, untrusted body: cap what we read.
-        if response.into_reader().take(64 * 1024).read_to_string(&mut body).is_err() {
-            return Vec::new();
-        }
-        parse_opensearch(&body)
-    })
+    let Ok(response) = ureq::get(&url).timeout(std::time::Duration::from_secs(3)).call() else {
+        return Vec::new();
+    };
+    let mut body = String::new();
+    // Remote, untrusted body: cap what we read.
+    if response.into_reader().take(64 * 1024).read_to_string(&mut body).is_err() {
+        return Vec::new();
+    }
+    parse_opensearch(&body)
 }
 
 /// `["query", ["suggestion", ...], ...]`
@@ -63,18 +61,6 @@ fn parse_opensearch(body: &str) -> Vec<String> {
         return Vec::new();
     };
     list.iter().filter_map(|item| item.as_str().map(String::from)).collect()
-}
-
-pub(crate) fn runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        // Only spawn_blocking is used; one async worker is enough.
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("tokio runtime")
-    })
 }
 
 #[cfg(test)]

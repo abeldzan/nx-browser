@@ -1,10 +1,14 @@
 mod install;
 mod manifest;
+mod native;
 mod polyfill;
+mod words;
 
 pub use install::{crx_zip, install_from_store, local_id, store_id, unpack_crx};
 pub use manifest::{read_manifest, Manifest};
+pub use native::{find_host, native_request, read_message, spawn_host, write_message};
 pub use polyfill::{patch_missing_apis, patch_unpacked_copy};
+pub use words::{install_summary, join_words, pattern_words, permission_words};
 
 /// Folders directly under `dirs` (or `dirs` themselves) that hold a `manifest.json`.
 pub fn discover(dirs: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {

@@ -7,7 +7,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
 use std::sync::mpsc::Sender;
@@ -16,22 +17,25 @@ use block2::{DynBlock, RcBlock};
 use browser_engine::EngineEvent;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
-use objc2_app_kit::{NSApplication, NSEvent, NSImage, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSViewController};
-use objc2_foundation::{NSArray, NSDate, NSError, NSLocale, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSet, NSSize, NSString, NSURL, NSURLRequest, NSUserDefaults, NSNotification, NSNotificationCenter};
+use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2_app_kit::{NSApplication, NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSEvent, NSGraphicsContext, NSImage, NSMenuItem, NSPopover, NSPopoverBehavior, NSPopoverDelegate, NSViewController};
+use objc2_foundation::{NSArray, NSData, NSDate, NSDictionary, NSError, NSJSONReadingOptions, NSJSONSerialization, NSJSONWritingOptions, NSLocalizedDescriptionKey, NSLocale, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRectEdge, NSSet, NSSize, NSString, NSURL, NSURLRequest, NSUserDefaults, NSNotification, NSNotificationCenter};
 use objc2_web_kit::{
     WKWebExtension, WKWebExtensionAction, WKWebExtensionContext, WKWebExtensionContextPermissionStatus,
     WKWebExtensionController, WKWebExtensionControllerConfiguration, WKWebExtensionControllerDelegate,
-    WKWebExtensionMatchPattern, WKWebExtensionPermission, WKWebExtensionTab, WKWebExtensionTabChangedProperties,
+    WKWebExtensionMatchPattern, WKWebExtensionMessagePort, WKWebExtensionPermission, WKWebExtensionTab, WKWebExtensionTabChangedProperties,
     WKWebExtensionTabConfiguration, WKWebExtensionWindow, WKWebExtensionWindowConfiguration, WKWebExtensionWindowState,
     WKWebExtensionWindowType, WKWebExtensionContextErrorsDidUpdateNotification, WKNavigationAction, WKSnapshotConfiguration, WKUIDelegate, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataRecord, WKWindowFeatures,
     WKWebExtensionDataRecord, WKWebExtensionDataTypeLocal, WKWebExtensionDataTypeSession, WKWebExtensionDataTypeSynchronized,
 };
 
 pub const SCHEME: &str = "webkit-extension://";
+/// What the polyfill's `sidePanel.open` puts before its page in the `tabs.create` it makes, so the page docks as a panel.
+const PANEL_REQUEST: &str = "nxbrowser://side-panel#";
 
 type TabReply = RcBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionTab>, *mut NSError)>;
 type WindowReply = RcBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionWindow>, *mut NSError)>;
+type NativeReply = RcBlock<dyn Fn(*mut AnyObject, *mut NSError)>;
 
 /// The extension call a page the UI opens for it answers: `tabs.create`, `windows.create`, or
 /// nothing (a window's later pages).
@@ -52,6 +56,18 @@ enum Prompt {
     Permissions(RcBlock<dyn Fn(NonNull<NSSet<WKWebExtensionPermission>>, *mut NSDate)>, Retained<NSSet<WKWebExtensionPermission>>),
     Urls(RcBlock<dyn Fn(NonNull<NSSet<NSURL>>, *mut NSDate)>, Retained<NSSet<NSURL>>),
     Patterns(RcBlock<dyn Fn(NonNull<NSSet<WKWebExtensionMatchPattern>>, *mut NSDate)>, Retained<NSSet<WKWebExtensionMatchPattern>>),
+}
+
+impl Prompt {
+    /// Grants nothing; WebKit raises if a reply block is dropped uncalled.
+    fn deny(self) {
+        let none = std::ptr::null_mut();
+        match self {
+            Prompt::Permissions(reply, _) => reply.call((NonNull::from(&*NSSet::new()), none)),
+            Prompt::Urls(reply, _) => reply.call((NonNull::from(&*NSSet::new()), none)),
+            Prompt::Patterns(reply, _) => reply.call((NonNull::from(&*NSSet::new()), none)),
+        }
+    }
 }
 
 struct Profile {
@@ -78,18 +94,27 @@ struct State {
     tabs: Vec<Retained<NxExtTab>>,
     active: Option<String>,
     /// Pending prompts with the profile and extension they are for.
-    prompts: HashMap<u64, (String, String, Prompt)>,
+    prompts: HashMap<u64, (String, String, String, Prompt)>,
     next_prompt: u64,
     /// `tabs.create` and `windows.create` replies waiting for the UI to open a tab at that URL.
     pending_tabs: Vec<Pending>,
+    /// Pages the polyfill's `sidePanel.open` asked for (`PANEL_REQUEST`): the UI docks them, and they aren't tabs.
+    // shortcut: kept until quit, one short URL per page asked for; prune on close if extensions vary them a lot.
+    panels: std::collections::HashSet<String>,
     /// Where the last clicked action button sits, in window points from the top left: x, y, width, height.
     anchor: [f64; 4],
     /// UI delegate of the open popup's page; WebKit holds delegates weakly.
     popup_ui: Option<Retained<NxPopupUI>>,
     /// The popup shown on the last click before WebKit asked for it; see `presentPopupForAction`.
     early_popup: Option<Retained<WKWebExtensionAction>>,
+    /// Action icons written out for the UI, by extension, profile and tab; cleared when the action changes.
+    icons: HashMap<(String, String, Option<String>), Option<PathBuf>>,
     /// Prints each new extension error to stderr; the extensions panel only shows the first, truncated.
     _errors_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    /// Requests the user denied this run, as (store, extension, request text): asked again, they're denied quietly.
+    denied: std::collections::HashSet<(String, String, String)>,
+    /// Why an extension couldn't be read or started, by id; shown on its row instead of looking installed.
+    failures: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -109,10 +134,14 @@ impl Extensions {
             prompts: HashMap::new(),
             next_prompt: 1,
             pending_tabs: Vec::new(),
+            panels: Default::default(),
             anchor: [0.0; 4],
             popup_ui: None,
             early_popup: None,
+            icons: HashMap::new(),
             _errors_observer: observe_errors(),
+            failures: HashMap::new(),
+            denied: std::collections::HashSet::new(),
         }));
         CURRENT.with(|current| *current.borrow_mut() = Rc::downgrade(&shared));
         Self(shared)
@@ -188,6 +217,7 @@ impl Extensions {
             }
             if let Some(extension) = unsafe { Retained::retain(extension) } {
                 let patterns = connectable_patterns(&extension);
+                shared.borrow_mut().failures.remove(&id);
                 shared.borrow_mut().parsed.insert(id.clone(), extension);
                 let stores = shared.borrow().profiles.keys().cloned().collect::<Vec<_>>();
                 for store in stores {
@@ -201,6 +231,7 @@ impl Extensions {
             } else if !error.is_null() {
                 let message = error_text(unsafe { &*error });
                 eprintln!("extension {id} failed to load: {message}");
+                shared.borrow_mut().failures.insert(id.clone(), format!("Couldn't be read: {message}"));
             }
             let _ = events.send(EngineEvent::ExtensionChanged { id: id.clone() });
         });
@@ -212,7 +243,9 @@ impl Extensions {
             let mut state = self.0.borrow_mut();
             state.wanted.remove(id);
             state.parsed.remove(id);
+            state.failures.remove(id);
             state.keep_alive.remove(id);
+            state.icons.retain(|(icon_id, ..), _| icon_id != id);
             state
                 .profiles
                 .values_mut()
@@ -238,7 +271,8 @@ impl Extensions {
         for context in contexts {
             errors.extend(unsafe { context.errors() }.to_vec());
         }
-        let mut messages = errors.iter().map(|error| error_text(error)).collect::<Vec<_>>();
+        let failure = self.0.borrow().failures.get(id).cloned();
+        let mut messages = failure.into_iter().chain(errors.iter().map(|error| error_text(error))).collect::<Vec<_>>();
         messages.dedup();
         messages
     }
@@ -317,20 +351,74 @@ impl Extensions {
         true
     }
 
-    pub fn badge(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> String {
-        let Some(context) = self.context(id, store_id) else {
-            return String::new();
-        };
+    /// The extension's action as it stands for that tab, or its default one.
+    fn action(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> Option<Retained<WKWebExtensionAction>> {
+        let context = self.context(id, store_id)?;
         let tab = tab_id.and_then(|tab_id| self.tab(tab_id));
         unsafe { context.actionForTab(tab.as_deref().map(ProtocolObject::from_ref)) }
-            .map(|action| unsafe { action.badgeText() }.to_string())
-            .unwrap_or_default()
+    }
+
+    pub fn badge(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> String {
+        self.action(id, store_id, tab_id).map(|action| unsafe { action.badgeText() }.to_string()).unwrap_or_default()
+    }
+
+    /// The button's tooltip: `action.setTitle`, else the manifest's `default_title`, else the extension's name.
+    pub fn action_label(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> String {
+        self.action(id, store_id, tab_id).map(|action| unsafe { action.label() }.to_string()).unwrap_or_default()
+    }
+
+    /// The extension's own items for its button's right-click menu (`contextMenus` with `contexts: ["action"]`);
+    /// WebKit runs a picked one.
+    pub fn action_menu(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> Vec<Retained<NSMenuItem>> {
+        self.action(id, store_id, tab_id).map(|action| unsafe { action.menuItems() }.to_vec()).unwrap_or_default()
+    }
+
+    /// The action's icon as WebKit has it now (`action.setIcon`, else the manifest's), as a PNG file the UI can show.
+    pub fn action_icon(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> Option<PathBuf> {
+        let key = (id.to_string(), store_id.to_string(), tab_id.map(str::to_string));
+        if let Some(path) = self.0.borrow().icons.get(&key) {
+            return path.clone();
+        }
+        let context = self.context(id, store_id)?;
+        let tab = tab_id.and_then(|tab_id| self.tab(tab_id));
+        let image = unsafe { context.actionForTab(tab.as_deref().map(ProtocolObject::from_ref)) }.and_then(|action| unsafe { action.iconForSize(NSSize::new(32., 32.)) });
+        let path = image.and_then(|image| icon_file(&image));
+        self.0.borrow_mut().icons.insert(key, path.clone());
+        path
+    }
+
+    /// False while the extension has turned its button off (`action.disable`).
+    pub fn action_enabled(&self, id: &str, store_id: &str, tab_id: Option<&str>) -> bool {
+        self.action(id, store_id, tab_id).is_none_or(|action| unsafe { action.isEnabled() })
+    }
+
+    /// The page an extension running in this profile puts in place of the new tab page (`chrome_url_overrides.newtab`).
+    pub fn new_tab_override(&self, store_id: &str) -> Option<String> {
+        let mut contexts = self.0.borrow().profiles.get(store_id)?.contexts.iter().map(|(id, context)| (id.clone(), context.clone())).collect::<Vec<_>>();
+        // shortcut: the first by id wins where Chrome takes the latest installed; track install order if two collide.
+        contexts.sort_by(|a, b| a.0.cmp(&b.0));
+        contexts.iter().find_map(|(_, context)| url_string(unsafe { context.overrideNewTabPageURL() }))
+    }
+
+    /// Answers an `EngineEvent::ExtensionQuery` with the JSON the polyfill reads, or an error it throws.
+    pub fn answer_query(&self, query: u64, answer: Result<String, String>) {
+        let Some(reply) = NATIVE_REPLIES.with_borrow_mut(|replies| replies.remove(&query)) else {
+            return;
+        };
+        match answer.map(|json| from_json(json.as_bytes())) {
+            Ok(Some(answer)) => reply.call((Retained::as_ptr(&answer) as *mut _, std::ptr::null_mut())),
+            Ok(None) => reply_error(&reply, "NxBrowser gave an unreadable answer."),
+            Err(error) => reply_error(&reply, &error),
+        }
     }
 
     pub fn answer_prompt(&self, prompt: u64, allow: bool) {
-        let Some((store, id, prompt)) = self.0.borrow_mut().prompts.remove(&prompt) else {
+        let Some((store, id, request, prompt)) = self.0.borrow_mut().prompts.remove(&prompt) else {
             return;
         };
+        if !allow {
+            self.0.borrow_mut().denied.insert((store.clone(), id.clone(), request));
+        }
         let none = std::ptr::null_mut();
         let granted = match prompt {
             Prompt::Permissions(reply, asked) => {
@@ -374,14 +462,7 @@ impl Extensions {
         }
         // Side panels aren't tabs in Chrome: Kluff only trusts its panel's messages when `sender.tab` is unset.
         if self.is_side_panel(url, store_id) {
-            let pending = {
-                let mut state = self.0.borrow_mut();
-                let index = state.pending_tabs.iter().position(|pending| pending.url == url);
-                index.map(|index| state.pending_tabs.remove(index))
-            };
-            if let Some(pending) = pending {
-                answer(pending, None);
-            }
+            self.panel_shown(url);
             return;
         }
         let (pending, controller) = {
@@ -428,6 +509,7 @@ impl Extensions {
             if state.active.as_deref() == Some(tab_id) {
                 state.active = None;
             }
+            state.icons.retain(|(.., tab), _| tab.as_deref() != Some(tab_id));
             let Some(tab) = state.tabs.iter().position(|tab| tab.ivars().tab_id == tab_id).map(|index| state.tabs.remove(index)) else {
                 return;
             };
@@ -471,7 +553,32 @@ impl Extensions {
         }
     }
 
+    /// A side panel at `url` opened or came forward: answers the `tabs.create` (`sidePanel.open`) that asked for it
+    /// with no tab, as side panels aren't tabs. One already open never reaches `opened`, and an unanswered request
+    /// would claim the next tab the user opens.
+    pub fn panel_shown(&self, url: &str) {
+        let pending = {
+            let mut state = self.0.borrow_mut();
+            let index = state.pending_tabs.iter().position(|pending| pending.url == url);
+            index.map(|index| state.pending_tabs.remove(index))
+        };
+        if let Some(pending) = pending {
+            answer(pending, None);
+        }
+    }
+
+    /// The extension whose `sidePanel.open` asked for this page, if one did.
+    pub fn panel_owner(&self, url: &str) -> Option<String> {
+        if !self.0.borrow().panels.contains(url) {
+            return None;
+        }
+        url.strip_prefix(SCHEME)?.split('/').next().map(str::to_string)
+    }
+
     fn is_side_panel(&self, url: &str, store_id: &str) -> bool {
+        if self.0.borrow().panels.contains(url) {
+            return true;
+        }
         let Some(context) = url.strip_prefix(SCHEME).and_then(|rest| rest.split('/').next()).and_then(|id| self.context(id, store_id)) else {
             return false;
         };
@@ -594,7 +701,10 @@ fn load_context(shared: &Rc<RefCell<State>>, store_id: &str, id: &str) {
         }
     }
     if let Err(error) = unsafe { controller.loadExtensionContext_error(&context) } {
-        eprintln!("extension {id} did not start: {}", error_text(&error));
+        let message = error_text(&error);
+        eprintln!("extension {id} did not start: {message}");
+        shared.borrow_mut().failures.insert(id.to_string(), format!("Couldn't start: {message}"));
+        let _ = shared.borrow().events.send(EngineEvent::ExtensionChanged { id: id.to_string() });
         return;
     }
     // Borrow released first: creating the page calls into WebKit, which may call back into the delegate.
@@ -698,11 +808,16 @@ fn present_popup(shared: &Rc<RefCell<State>>, action: &WKWebExtensionAction, con
     popover.setDelegate(Some(ProtocolObject::from_ref(&*ui)));
     let [x, y, w, h] = shared.borrow().anchor;
     shared.borrow_mut().popup_ui = Some(ui);
+    // Beside its button in the rail along the window's left edge; else under it, or over it when it sits low.
+    // shortcut: 64pt stands in for the UI's 50pt RAIL_W, which this crate can't see; pass the edge if the rail widens.
+    let beside = x + w < 64.;
+    let above = y > content.bounds().size.height / 2.;
     let (rect, edge) = if content.isFlipped() {
-        (NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), NSRectEdge::MaxY)
+        (NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)), if above { NSRectEdge::MinY } else { NSRectEdge::MaxY })
     } else {
-        (NSRect::new(NSPoint::new(x, content.bounds().size.height - y - h), NSSize::new(w, h)), NSRectEdge::MinY)
+        (NSRect::new(NSPoint::new(x, content.bounds().size.height - y - h), NSSize::new(w, h)), if above { NSRectEdge::MaxY } else { NSRectEdge::MinY })
     };
+    let edge = if beside { NSRectEdge::MaxX } else { edge };
     popover.showRelativeToRect_ofView_preferredEdge(rect, &content, edge);
     true
 }
@@ -807,9 +922,13 @@ fn queue_prompt(shared: &Weak<RefCell<State>>, store: &str, context: &WKWebExten
         return;
     };
     let mut state = state.borrow_mut();
+    if state.denied.contains(&(store.to_string(), context_id(context), request.clone())) {
+        drop(state);
+        return prompt.deny();
+    }
     let key = state.next_prompt;
     state.next_prompt += 1;
-    state.prompts.insert(key, (store.to_string(), context_id(context), prompt));
+    state.prompts.insert(key, (store.to_string(), context_id(context), request.clone(), prompt));
     let _ = state.events.send(EngineEvent::ExtensionPrompt { prompt: key, id: context_id(context), request });
 }
 
@@ -1176,15 +1295,23 @@ define_class!(
             &self,
             _controller: &WKWebExtensionController,
             configuration: &WKWebExtensionTabConfiguration,
-            _context: &WKWebExtensionContext,
+            context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionTab>, *mut NSError)>,
         ) {
-            let url = url_string(unsafe { configuration.url() }).unwrap_or_else(|| "nxbrowser://home".into());
+            let mut url = url_string(unsafe { configuration.url() }).unwrap_or_else(|| "nxbrowser://home".into());
             let Some(shared) = self.ivars().shared.upgrade() else {
                 return;
             };
-            // Built-in pages are not tabs to extensions, so no tab will ever answer.
-            if url.starts_with("nxbrowser://") {
+            if let Some(page) = url.strip_prefix(PANEL_REQUEST) {
+                // Only the extension's own pages dock as its panel.
+                if !page.starts_with(&format!("{SCHEME}{}/", context_id(context))) {
+                    return reply.call((std::ptr::null_mut(), Retained::as_ptr(&ns_error("Invalid side panel path.")) as *mut _));
+                }
+                url = page.to_string();
+                shared.borrow_mut().panels.insert(url.clone());
+            }
+            // Built-in pages and side panels are not tabs to extensions, so no tab will ever answer.
+            if url.starts_with("nxbrowser://") || shared.borrow().panels.contains(&url) {
                 reply.call((std::ptr::null_mut(), std::ptr::null_mut()));
             } else {
                 shared.borrow_mut().pending_tabs.push(Pending { url: url.clone(), reply: Reply::Tab(reply.copy()), window: None });
@@ -1244,7 +1371,7 @@ define_class!(
             context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(NonNull<NSSet<WKWebExtensionPermission>>, *mut NSDate)>,
         ) {
-            let request = permissions.iter().map(|permission| permission.to_string()).collect::<Vec<_>>().join(", ");
+            let request = format!("to {}", browser_extensions::join_words(permissions.iter().map(|permission| browser_extensions::permission_words(&permission.to_string()))));
             queue_prompt(&self.ivars().shared, &self.ivars().store, context, request, Prompt::Permissions(reply.copy(), permissions.retain()));
         }
 
@@ -1257,8 +1384,8 @@ define_class!(
             context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(NonNull<NSSet<NSURL>>, *mut NSDate)>,
         ) {
-            let request = urls.iter().filter_map(|url| url.host()).map(|host| host.to_string()).collect::<Vec<_>>().join(", ");
-            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("access to {request}"), Prompt::Urls(reply.copy(), urls.retain()));
+            let request = browser_extensions::join_words(urls.iter().filter_map(|url| url.host()).map(|host| host.to_string()));
+            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("to read and change data on {request}"), Prompt::Urls(reply.copy(), urls.retain()));
         }
 
         #[unsafe(method(webExtensionController:promptForPermissionMatchPatterns:inTab:forExtensionContext:completionHandler:))]
@@ -1270,13 +1397,17 @@ define_class!(
             context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(NonNull<NSSet<WKWebExtensionMatchPattern>>, *mut NSDate)>,
         ) {
-            let request = patterns.iter().map(|pattern| unsafe { pattern.string() }.to_string()).collect::<Vec<_>>().join(", ");
-            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("access to {request}"), Prompt::Patterns(reply.copy(), patterns.retain()));
+            let request = browser_extensions::join_words(patterns.iter().map(|pattern| browser_extensions::pattern_words(&unsafe { pattern.string() }.to_string())));
+            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("to read and change data on {request}"), Prompt::Patterns(reply.copy(), patterns.retain()));
         }
 
         #[unsafe(method(webExtensionController:didUpdateAction:forExtensionContext:))]
         unsafe fn did_update_action(&self, _controller: &WKWebExtensionController, _action: &WKWebExtensionAction, context: &WKWebExtensionContext) {
-            send(&self.ivars().shared, EngineEvent::ExtensionChanged { id: context_id(context) });
+            let id = context_id(context);
+            if let Some(shared) = self.ivars().shared.upgrade() {
+                shared.borrow_mut().icons.retain(|(icon_id, ..), _| *icon_id != id);
+            }
+            send(&self.ivars().shared, EngineEvent::ExtensionChanged { id });
         }
 
         #[unsafe(method(webExtensionController:presentPopupForAction:forExtensionContext:completionHandler:))]
@@ -1300,8 +1431,276 @@ define_class!(
                 fail(reply);
             }
         }
+
+        // `runtime.sendNativeMessage`: to the polyfill's bridge into the app, or to a Chrome native messaging host.
+        #[unsafe(method(webExtensionController:sendMessage:toApplicationWithIdentifier:forExtensionContext:replyHandler:))]
+        unsafe fn send_native_message(
+            &self,
+            _controller: &WKWebExtensionController,
+            message: &AnyObject,
+            application: Option<&NSString>,
+            context: &WKWebExtensionContext,
+            reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>,
+        ) {
+            let (id, application) = (context_id(context), application.map(|name| name.to_string()).unwrap_or_default());
+            let Some(json) = to_json(message) else {
+                return reply_error(reply, "Message is not JSON-serializable.");
+            };
+            if application == APP_BRIDGE {
+                return app_message(&self.ivars().shared, &self.ivars().store, &id, &json, reply);
+            }
+            let host = match browser_extensions::find_host(&application, &id) {
+                Ok(host) => host,
+                Err(error) => return reply_error(reply, &error.to_string()),
+            };
+            let key = NEXT_NATIVE.with(|next| next.replace(next.get() + 1));
+            NATIVE_REPLIES.with_borrow_mut(|replies| replies.insert(key, reply.copy()));
+            std::thread::spawn(move || {
+                let result = browser_extensions::native_request(&host, &id, &json).map_err(|error| format!("{error:#}"));
+                dispatch2::DispatchQueue::main().exec_async(move || {
+                    let Some(reply) = NATIVE_REPLIES.with_borrow_mut(|replies| replies.remove(&key)) else {
+                        return;
+                    };
+                    match result.map(|bytes| from_json(&bytes)) {
+                        Ok(Some(answer)) => reply.call((Retained::as_ptr(&answer) as *mut _, std::ptr::null_mut())),
+                        Ok(None) => reply_error(&reply, "Error when communicating with the native messaging host."),
+                        Err(error) => reply_error(&reply, &error),
+                    }
+                });
+            });
+        }
+
+        // `runtime.connectNative`: a long-lived Chrome native messaging host.
+        #[unsafe(method(webExtensionController:connectUsingMessagePort:forExtensionContext:completionHandler:))]
+        unsafe fn connect_native(
+            &self,
+            _controller: &WKWebExtensionController,
+            port: &WKWebExtensionMessagePort,
+            context: &WKWebExtensionContext,
+            completion: &DynBlock<dyn Fn(*mut NSError)>,
+        ) {
+            let application = unsafe { port.applicationIdentifier() }.map(|name| name.to_string()).unwrap_or_default();
+            match open_native_port(port, &application, &context_id(context)) {
+                Ok(()) => done(completion),
+                Err(error) => completion.call((Retained::as_ptr(&ns_error(&error.to_string())) as *mut _,)),
+            }
+        }
     }
 );
+
+/// What the polyfill names as the application for its requests to the app.
+const APP_BRIDGE: &str = "nxbrowser";
+
+/// The polyfill's requests to the app. `{ download: { url, filename } }` is `chrome.downloads.download`, fetched with the
+/// profile's cookies and saved where the browser's own downloads go; the reply carries its id.
+fn app_message(shared: &Weak<RefCell<State>>, store: &str, id: &str, json: &[u8], reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+    let request = serde_json::from_slice::<serde_json::Value>(json).unwrap_or_default();
+    if let Some(query) = request.get("query") {
+        return app_query(shared, store, id, query, reply);
+    }
+    if !may(shared, store, id, "downloads") {
+        return reply_error(reply, "Missing the \"downloads\" permission.");
+    }
+    let download = &request["download"];
+    // Web and data URLs and the extension's own files; never local files or other extensions'.
+    let own = format!("{SCHEME}{id}/");
+    let url = download["url"].as_str().filter(|url| {
+        let lower = url.to_ascii_lowercase();
+        ["http://", "https://", "data:"].iter().any(|scheme| lower.starts_with(scheme)) || url.starts_with(&own)
+    });
+    let Some(url) = url.and_then(|url| NSURL::URLWithString(&NSString::from_str(url))) else {
+        return reply_error(reply, "Invalid URL.");
+    };
+    let Some(shared) = shared.upgrade() else {
+        return reply_error(reply, "NxBrowser is closing.");
+    };
+    // The hidden keep-alive page is in the profile's data store, so the download carries its cookies.
+    let (view, events) = {
+        let state = shared.borrow();
+        (state.profiles.get(store).and_then(|profile| profile.keepalive.get(id).cloned()), state.events.clone())
+    };
+    let Some(view) = view else {
+        return reply_error(reply, "Downloads are not available to this extension yet.");
+    };
+    let filename = download["filename"].as_str().filter(|name| !name.is_empty()).map(str::to_string);
+    let reply = reply.copy();
+    crate::webkit::download_for_extension(&view, &url, filename, events, move |download| {
+        if let Some(answer) = from_json(format!(r#"{{"id":{download}}}"#).as_bytes()) {
+            reply.call((Retained::as_ptr(&answer) as *mut _, std::ptr::null_mut()));
+        }
+    });
+}
+
+/// `{ query: { kind, … } }`: the polyfill reading the browser's bookmarks, history, closed tabs or downloads, which the
+/// UI answers (`answer_query`) from this profile's data.
+fn app_query(shared: &Weak<RefCell<State>>, store: &str, id: &str, query: &serde_json::Value, reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>) {
+    let permission = match query["kind"].as_str().unwrap_or_default() {
+        "bookmarks" => "bookmarks",
+        "history" | "visits" => "history",
+        "topSites" => "topSites",
+        "closed" => "sessions",
+        "downloads" => "downloads",
+        _ => return reply_error(reply, "Unknown request."),
+    };
+    if !may(shared, store, id, permission) {
+        return reply_error(reply, &format!("Missing the \"{permission}\" permission."));
+    }
+    let Some(shared) = shared.upgrade() else {
+        return reply_error(reply, "NxBrowser is closing.");
+    };
+    let key = NEXT_NATIVE.with(|next| next.replace(next.get() + 1));
+    NATIVE_REPLIES.with_borrow_mut(|replies| replies.insert(key, reply.copy()));
+    let _ = shared.borrow().events.send(EngineEvent::ExtensionQuery { query: key, store: store.to_string(), request: query.to_string() });
+}
+
+/// Whether extension `id` in data store `store` holds `permission`. Any extension with `nativeMessaging` can reach the
+/// app bridge, so each request checks the permission its Chrome API needs.
+fn may(shared: &Weak<RefCell<State>>, store: &str, id: &str, permission: &str) -> bool {
+    let Some(shared) = shared.upgrade() else {
+        return false;
+    };
+    let context = shared.borrow().profiles.get(store).and_then(|profile| profile.contexts.get(id).cloned());
+    context.is_some_and(|context| unsafe { context.hasPermission(&NSString::from_str(permission)) })
+}
+
+/// A host process behind a `connectNative` port; messages for it go to its writer thread.
+struct NativePort {
+    port: Retained<WKWebExtensionMessagePort>,
+    to_host: std::sync::mpsc::Sender<Vec<u8>>,
+    child: Child,
+}
+
+thread_local! {
+    static NEXT_NATIVE: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static NATIVE_PORTS: RefCell<HashMap<u64, NativePort>> = RefCell::new(HashMap::new());
+    /// `sendNativeMessage` replies waiting on a host's answer.
+    static NATIVE_REPLIES: RefCell<HashMap<u64, NativeReply>> = RefCell::new(HashMap::new());
+}
+
+/// Starts the host and wires it to `port`: a thread writes what the extension sends, another reads what the host answers.
+fn open_native_port(port: &WKWebExtensionMessagePort, application: &str, id: &str) -> anyhow::Result<()> {
+    let host = browser_extensions::find_host(application, id)?;
+    let mut child = browser_extensions::spawn_host(&host, id)?;
+    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("Failed to start native messaging host.");
+    };
+    let key = NEXT_NATIVE.with(|next| next.replace(next.get() + 1));
+    let (to_host, outbox) = std::sync::mpsc::channel::<Vec<u8>>();
+    // A host that stops reading would block its pipe, so writes never happen on the main thread.
+    std::thread::spawn(move || {
+        for message in outbox {
+            if browser_extensions::write_message(&mut stdin, &message).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok(Some(message)) = browser_extensions::read_message(&mut stdout) {
+            dispatch2::DispatchQueue::main().exec_async(move || {
+                let port = NATIVE_PORTS.with_borrow(|ports| ports.get(&key).map(|entry| entry.port.clone()));
+                if let (Some(port), Some(message)) = (port, from_json(&message)) {
+                    unsafe { port.sendMessage_completionHandler(Some(&message), None) };
+                }
+            });
+        }
+        dispatch2::DispatchQueue::main().exec_async(move || close_native_port(key, Some("Native host has exited.")));
+    });
+    let on_message = RcBlock::new(move |message: *mut AnyObject, _error: *mut NSError| {
+        let Some(json) = unsafe { message.as_ref() }.and_then(to_json) else {
+            return;
+        };
+        NATIVE_PORTS.with_borrow(|ports| {
+            if let Some(entry) = ports.get(&key) {
+                let _ = entry.to_host.send(json);
+            }
+        });
+    });
+    let on_disconnect = RcBlock::new(move |_error: *mut NSError| close_native_port(key, None));
+    unsafe {
+        port.setMessageHandler(Some(&on_message));
+        port.setDisconnectHandler(Some(&on_disconnect));
+    }
+    NATIVE_PORTS.with_borrow_mut(|ports| ports.insert(key, NativePort { port: port.retain(), to_host, child }));
+    Ok(())
+}
+
+/// Ends a native port from either side: the host stops, and the extension hears why unless it hung up itself.
+fn close_native_port(key: u64, error: Option<&str>) {
+    let Some(mut entry) = NATIVE_PORTS.with_borrow_mut(|ports| ports.remove(&key)) else {
+        return;
+    };
+    let _ = entry.child.kill();
+    let _ = entry.child.wait();
+    if let Some(error) = error {
+        unsafe { entry.port.disconnectWithError(Some(&ns_error(error))) };
+    }
+}
+
+/// JSON for a message WebKit hands over. Wrapped in an array first: Foundation raises, rather than fails, on a bare
+/// string or number, and an Objective-C exception would abort the app.
+fn to_json(value: &AnyObject) -> Option<Vec<u8>> {
+    let list = NSArray::from_slice(&[value]);
+    if !unsafe { NSJSONSerialization::isValidJSONObject(&list) } {
+        return None;
+    }
+    let data = unsafe { NSJSONSerialization::dataWithJSONObject_options_error(&list, NSJSONWritingOptions::empty()) }.ok()?;
+    let bytes = data.to_vec();
+    Some(bytes.get(1..bytes.len().checked_sub(1)?)?.to_vec())
+}
+
+fn from_json(json: &[u8]) -> Option<Retained<AnyObject>> {
+    let wrapped = [b"[", json, b"]"].concat();
+    let value = NSJSONSerialization::JSONObjectWithData_options_error(&NSData::with_bytes(&wrapped), NSJSONReadingOptions::empty()).ok()?;
+    value.downcast::<NSArray>().ok()?.firstObject()
+}
+
+fn ns_error(message: &str) -> Retained<NSError> {
+    let text = NSString::from_str(message);
+    let info = NSDictionary::<NSString, AnyObject>::from_slices(&[unsafe { NSLocalizedDescriptionKey }], &[text.as_ref()]);
+    unsafe { NSError::errorWithDomain_code_userInfo(&NSString::from_str("NxBrowser"), 1, Some(&info)) }
+}
+
+fn reply_error(reply: &DynBlock<dyn Fn(*mut AnyObject, *mut NSError)>, message: &str) {
+    reply.call((std::ptr::null_mut(), Retained::as_ptr(&ns_error(message)) as *mut _));
+}
+
+/// `image` drawn at 32pt on a 2x bitmap, written as a PNG named by its contents, so a changed icon gets a new path.
+fn icon_file(image: &NSImage) -> Option<PathBuf> {
+    let size = NSSize::new(32., 32.);
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            64,
+            64,
+            8,
+            4,
+            true,
+            false,
+            NSDeviceRGBColorSpace,
+            0,
+            0,
+        )
+    }?;
+    rep.setSize(size);
+    let graphics = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&graphics));
+    image.drawInRect(NSRect::new(NSPoint::new(0., 0.), size));
+    NSGraphicsContext::restoreGraphicsState_class();
+    let png = unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }?.to_vec();
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&png, &mut hash);
+    let dir = std::env::temp_dir().join("nx-action-icons");
+    let path = dir.join(format!("{:016x}.png", std::hash::Hasher::finish(&hash)));
+    if !path.is_file() {
+        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::write(&path, png).ok()?;
+    }
+    Some(path)
+}
 
 impl NxExtDelegate {
     fn new(mtm: MainThreadMarker, ivars: Ivars) -> Retained<Self> {

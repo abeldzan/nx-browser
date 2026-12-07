@@ -13,6 +13,16 @@ pub struct LogicalRect {
     pub height: f64,
 }
 
+/// Where a native press, drag or hover is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Begin,
+    Move,
+    End,
+    /// The pointer came over it, no button held.
+    Enter,
+}
+
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Navigated {
@@ -48,8 +58,16 @@ pub enum EngineEvent {
         kind: String,
         request: u64,
     },
+    /// The Chrome Web Store listing's button asks where store extension `id` stands, or (`install`) was clicked; the
+    /// page waits for `answer_script(request, ..)` with `"available"`, `"installing"` or `"installed"`. `id` comes from
+    /// the tab's address, not the page.
+    StoreButton {
+        id: String,
+        install: bool,
+        request: u64,
+    },
     /// A message from the password script in a page frame (JSON with a `kind`); the page waits for
-    /// `answer_passwords(request, ..)`. `origin` comes from WebKit, not the page.
+    /// `answer_script(request, ..)`. `origin` comes from WebKit, not the page.
     Passwords {
         tab_id: String,
         origin: String,
@@ -78,6 +96,38 @@ pub enum EngineEvent {
         value: String,
     },
     Shortcut(Shortcut),
+    /// The item at this index in the last `show_menu` was picked.
+    MenuPick(usize),
+    /// A control in the open popover ran the action with this id.
+    PopoverAction(u32),
+    /// The text in the open popover's field `field` changed.
+    PopoverText {
+        field: u32,
+        text: String,
+    },
+    /// The popover closed on its own (a press outside it, or Esc).
+    PopoverClosed,
+    /// A list key in a floating panel's search field (the palette's, the find bar's): `up`, `down`, `enter`,
+    /// `cmd-enter`, `shift-enter`, `tab`, `escape`, `right` (caret at the end) or `backspace` (field empty).
+    PopoverKey { field: u32, key: String },
+    /// The floating panel (the command palette) closed because it lost key: a click outside it.
+    PanelClosed,
+    /// An item of native list `list` was dragged from position `from` to `to`.
+    ListReorder { list: u32, from: usize, to: usize },
+    /// A press on window frame `key`'s title strip (`edges` 0: a move) or resize rim (`edges`: 1 left, 2 right,
+    /// 4 top, 8 bottom), followed while held; or the pointer entering the frame. At `x`, `y` in the window's
+    /// content, top-left origin.
+    WindowGesture { key: String, phase: Phase, x: f64, y: f64, edges: u8, shift: bool },
+    /// Native item `id` (a tab pill, a space chip) dragged past a few points, followed until released.
+    ItemDrag { id: u32, phase: Phase, x: f64, y: f64 },
+    /// A right click on terminal tab `tab_id`'s screen that the program in it didn't ask for, at `x`, `y` in the
+    /// window's content (top-left origin): the window's terminal menu.
+    TerminalMenu { tab_id: String, x: f64, y: f64 },
+    /// The native window (settings) was closed: its close button, Esc or ⌘W.
+    NativeWindowClosed,
+    /// Keys pressed while recording a shortcut, in keystroke form: `escape`, `backspace`, or a combination
+    /// with ⌘ or ⌃; empty for a key without either.
+    RecordedKey(String),
     /// An extension finished loading, failed, or changed its toolbar button (badge, icon).
     ExtensionChanged {
         id: String,
@@ -86,6 +136,13 @@ pub enum EngineEvent {
     ExtensionPrompt {
         prompt: u64,
         id: String,
+        request: String,
+    },
+    /// An extension running in data store `store` reads the browser's data (`chrome.bookmarks`, `history`, …) as JSON
+    /// `request`, its permission for that already checked; answer with `Extensions::answer_query`.
+    ExtensionQuery {
+        query: u64,
+        store: String,
         request: String,
     },
     ActivateTab {
@@ -106,6 +163,12 @@ pub enum EngineEvent {
     /// ⌥-clicked link, to show in a floating preview over its page.
     Peek {
         url: String,
+    },
+    /// ⌘- or middle-clicked link from tab `from`'s page; `background` unless ⇧ was held too.
+    OpenLink {
+        url: String,
+        from: String,
+        background: bool,
     },
     Audio {
         tab_id: String,
@@ -247,7 +310,7 @@ impl Shortcut {
     }
 }
 
-/// A rebindable app shortcut; `keys` is the default, in gpui keystroke form, empty for none.
+/// A rebindable app shortcut; `keys` is the default, in keystroke form, empty for none.
 pub struct Binding {
     /// Settings key; stable across releases.
     pub id: &'static str,

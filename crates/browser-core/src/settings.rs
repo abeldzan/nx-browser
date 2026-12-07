@@ -37,13 +37,11 @@ pub struct Settings {
     pub inspector: bool,
     /// `#rrggbb`; empty means the theme's own accent.
     pub accent: String,
+    /// An image filling the window behind its windows; empty shows Liquid Glass.
+    pub wallpaper: String,
     pub reduce_motion: bool,
-    /// Font family for the browser's own UI; empty means the system font.
+    /// Font family for pages that set none, when `ui_font_pages` is on; empty means the system font.
     pub ui_font: String,
-    /// Base size of the browser's own text, in points; smaller and larger labels scale with it.
-    pub ui_font_size: f64,
-    /// Line height of the browser's own text, as a multiple of the font size.
-    pub ui_line_height: f64,
     /// Pages that set no font of their own use `ui_font`.
     pub ui_font_pages: bool,
     /// Page zoom per host, for hosts zoomed away from `page_zoom`.
@@ -52,6 +50,8 @@ pub struct Settings {
     pub detached_spaces: Vec<String>,
     /// Hidden spaces each holding one window torn off into an OS window of its own; never shown as spaces.
     pub detached_windows: Vec<String>,
+    /// Where along the stage's foot (0 left, 1 right) the minimized windows' shelf sits; the user drags it.
+    pub shelf_at: f64,
     /// Monospace font family for terminal tabs.
     pub terminal_font: String,
     pub terminal_font_size: f64,
@@ -95,18 +95,18 @@ impl Default for Settings {
             download_dir: crate::downloads_dir().display().to_string(),
             ask_download_path: false,
             screenshot_dir: String::new(),
-            suspend_after_secs: 120,
-            max_live_tabs: 6,
+            suspend_after_secs: 1800,
+            max_live_tabs: 12,
             inspector: true,
             accent: String::new(),
+            wallpaper: String::new(),
             reduce_motion: false,
             ui_font: String::new(),
-            ui_font_size: 13.0,
-            ui_line_height: 1.6,
             ui_font_pages: false,
             site_zoom: BTreeMap::new(),
             detached_spaces: Vec::new(),
             detached_windows: Vec::new(),
+            shelf_at: 0.5,
             terminal_font: "Menlo".into(),
             terminal_font_size: 12.0,
             terminal_line_height: 1.35,
@@ -159,11 +159,12 @@ mod tests {
 
     #[test]
     fn missing_fields_take_defaults() {
-        let parsed: Settings = serde_json::from_str(r#"{"search_engine":"Google"}"#).unwrap();
+        // `ui_font_size` is gone; older prefs that still carry it must load.
+        let parsed: Settings = serde_json::from_str(r#"{"search_engine":"Google","ui_font_size":15}"#).unwrap();
         assert_eq!(parsed.search_engine, "Google");
         assert_eq!(parsed.max_live_tabs, Settings::default().max_live_tabs);
         assert!(parsed.search_template().starts_with("https://www.google.com/"));
-        assert!(parsed.ui_font_size == 13.0 && !parsed.reduce_motion && parsed.accent.is_empty());
+        assert!(!parsed.reduce_motion && parsed.accent.is_empty());
         assert!(parsed.ui_font.is_empty() && !parsed.ui_font_pages);
         assert_eq!(parsed.zoom_for("example.com"), parsed.page_zoom);
         assert_eq!((parsed.terminal_font.as_str(), parsed.terminal_scrollback), ("Menlo", 10_000));

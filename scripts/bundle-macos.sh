@@ -29,6 +29,9 @@ rm -rf "$stage"
 mkdir -p "$stage"
 cp -R "$app" "$stage/"
 ln -s /Applications "$stage/Applications"
-hdiutil create -volname NxBrowser -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
+# diskutil replaces the deprecated `hdiutil create` (macOS 26+, as the release runner is); it won't overwrite.
+rm -f "$dmg"
+diskutil image create from --format UDZO --volumeName NxBrowser "$stage" "$dmg" >/dev/null
 rm -rf "$stage"
-echo "Built $dmg"
+# Its progress bar (on stderr, with the errors) ends without a newline.
+printf '\nBuilt %s\n' "$dmg"

@@ -11,55 +11,56 @@ use browser_core::{
 };
 use browser_engine::{DialogKind, Dir, EngineEvent, EngineSettings, Hole, LogicalRect, Notch, ScreenshotArea, Shortcut, WebEngine};
 use browser_engine_macos::{Extensions, LiveTab, MacEngine, EXTENSION_SCHEME};
-use browser_extensions::{discover, install_from_store, local_id, patch_missing_apis, patch_unpacked_copy, read_manifest, store_id, Manifest};
-use gpui::{
-    canvas, div, img, prelude::*, px, relative, rems, ClickEvent, Context, CursorStyle, DispatchPhase, Entity, FocusHandle,
-    Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, SharedString,
-    Subscription, Task, Window,
-};
-use crate::extensions::extension_icon;
-use crate::settings::{logical, measure_overlay};
-use crate::ui::{action_button, Kind};
-use gpuikit::elements::icon_button::icon_button;
-use gpuikit::elements::scroll_area::scroll_area;
-use gpuikit::elements::combobox::{combobox, ComboboxState};
-use gpuikit::elements::input::input;
-use gpuikit::elements::text_field::{text_field, Adornment};
-use gpuikit::icons::Icons;
+use browser_extensions::{discover, install_from_store, local_id, unpack_crx, patch_missing_apis, patch_unpacked_copy, read_manifest, store_id, Manifest};
+use crate::geom::{point, size, Bounds, Point, Size};
+use browser_engine_macos::ShellWindow;
+use crate::settings::logical;
 use tiling::{cell, move_border, neighbour, set_span, span, uncell, Side, Tile};
-use gpuikit::input::{bindings, InputState, InputStateEvent, SubmitOn};
-use gpuikit::layout::{h_stack, v_stack};
-use gpuikit::theme::{parse_hex, ActiveTheme, GlobalTheme, Theme, ThemeVariant, Themeable};
-use futures::StreamExt;
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+#[path = "frames.rs"]
+mod frames;
+#[path = "shelf.rs"]
+mod shelf;
+use frames::{DragItem, NativeInput};
+
+#[derive(Clone)]
+pub(crate) struct Confirm {
+    title: String,
+    detail: String,
+    action: &'static str,
+    /// Red for destroying something; the accent colour for going ahead (adding an extension).
+    danger: bool,
+    run: Rc<dyn Fn(&mut BrowserWindow)>,
+}
 
 pub struct BrowserWindow {
     pub(crate) model: WindowModel,
     /// Space chip being dragged, so a release outside the window can open it in its own.
     space_drag: Option<String>,
-    /// Held during a window drag when nothing else has GPUI focus: modifier changes only travel the focus path.
-    gesture_focus: FocusHandle,
+    /// The OS window this is.
+    pub(crate) shell: ShellWindow,
+    /// A frame is already on its way.
+    scheduled: Cell<bool>,
     /// The shortcut whose new keys settings is waiting for; app shortcuts are paused meanwhile.
     pub(crate) recording: Option<&'static str>,
     /// Takes the keys being recorded.
-    pub(crate) shortcut_focus: FocusHandle,
     /// Each space's tiled windows, keyed by window group, as a split tree laid out over the stage.
     tiles: HashMap<String, Tile>,
     /// Holds one torn-off window instead of a space: its tabs take the spaces' place in the title bar.
-    tab_window: bool,
+    pub(crate) tab_window: bool,
     /// A torn-off window's last tab closed; the window goes on the next render.
     close_window: bool,
     pub(crate) engine: MacEngine,
     /// Store URL or extension id typed in the extensions panel.
-    pub(crate) ext_input: Entity<InputState>,
     /// What each installed extension's manifest says, by id.
     pub(crate) ext_meta: HashMap<String, Manifest>,
     /// Permission requests from extensions: (prompt, extension id, what it asks for).
@@ -70,62 +71,84 @@ pub struct BrowserWindow {
     installs_rx: Receiver<(String, Result<std::path::PathBuf, String>)>,
     /// Last tab reported to extensions as active.
     ext_active: Option<String>,
-    address: Entity<InputState>,
-    find_input: Entity<InputState>,
-    pub(crate) home_input: Entity<InputState>,
-    pub(crate) ua_input: Entity<InputState>,
     /// Searchable font list in the Terminal settings; built on first show since it needs a `Window`.
-    pub(crate) term_font_picker: Option<Entity<ComboboxState<String>>>,
-    pub(crate) ui_font_picker: Option<Entity<ComboboxState<String>>>,
-    pub(crate) term_shell_input: Entity<InputState>,
-    pub(crate) name_input: Entity<InputState>,
     pub(crate) settings_open: bool,
     pub(crate) settings_section: SettingsSection,
     /// Filters the settings nav and the shortcut list.
-    pub(crate) settings_query: Entity<InputState>,
     /// Confirmation shown in the settings footer after an action.
-    pub(crate) settings_note: Option<SharedString>,
+    pub(crate) settings_note: Option<String>,
     pub(crate) settings_profile: Option<String>,
     pub(crate) delete_prompt: Option<String>,
+    /// "Are you sure?" before a destructive action; see `ask_confirm`.
+    pub(crate) confirm: Option<Confirm>,
     /// Bounds of open modal cards this frame; web pages are cut out beneath them.
     /// Open overlays this frame (bounds, corner radius); web pages are cut out beneath them.
     pub(crate) overlay_rects: Vec<(LogicalRect, f64)>,
     /// The open title-bar or rail popover; at most one at a time.
     pub(crate) popover: Option<Popover>,
-    /// The popover a press outside it just closed, and where; that press's click on its own button keeps it closed.
-    popover_dismissed: Option<(Popover, gpui::Point<Pixels>)>,
+    /// What each control in the open native popover runs, by its action id.
+    popover_actions: Vec<crate::settings::MenuAction>,
+    /// The same for the open native sheet, whose ids start at `native::SHEET_BASE`.
+    sheet_actions: Vec<crate::settings::MenuAction>,
+    /// The command palette's handlers, from `native::PANEL_BASE` up.
+    panel_actions: Vec<crate::settings::MenuAction>,
+    /// The address suggestions' handlers, from `native::LIST_BASE` up.
+    list_actions: Vec<crate::settings::MenuAction>,
+    pub(crate) home_actions: Vec<crate::settings::MenuAction>,
+    /// The native chrome's handlers, from `native::BAR_BASE` up.
+    bar_actions: Vec<crate::settings::MenuAction>,
+    /// The native title bar tools asked to merge this torn-off window back into the main one.
+    pub(crate) merge_requested: bool,
+    /// Presses, drags and hovers on native chrome since the last frame.
+    native_input: Vec<NativeInput>,
+    /// What each native drag id built this frame stands for.
+    drag_items: Vec<(u32, DragItem)>,
+    /// The native reorder lists shown, by list id.
+    reorder_lists: Vec<(u32, frames::ReorderList)>,
+    /// How each tab row built this frame should stand for the drag over it: its list, item widths, the item
+    /// hidden and the gap open; the engine slides it there once the row is in place.
+    pub(crate) list_arrangements: Vec<Arrangement>,
+    /// A dropped tab gliding from where its pill was (and that wide) into its slot.
+    pub(crate) tab_landing: Option<(String, Point, f64, Instant)>,
+    /// The address field was just opened and wants the caret.
+    address_caret: bool,
+    /// The address field was asked for by clicking the shown tab.
+    edit_in_strip: bool,
+    /// A new tab page to put the caret in once it is placed.
+    home_caret: Option<String>,
+    /// A space's rename field was just opened and wants the caret.
+    space_caret: bool,
+    /// How wide the space chips' capsule was last laid out, to centre it.
+    spaces_w: f64,
+    /// Where a dragged space chip is.
+    space_drag_at: Option<Point>,
+    /// Each blank tab's page area (width, height) when last placed, for laying out its new tab page.
+    pub(crate) page_sizes: HashMap<String, (f64, f64)>,
+    /// The find bar's handlers, from `native::FIND_BASE` up.
+    find_actions: Vec<crate::settings::MenuAction>,
+    /// The settings window's handlers, from `native::WINDOW_BASE` up.
+    window_actions: Vec<crate::settings::MenuAction>,
+    /// What is typed in the open popover's text fields, by field id.
+    pub(crate) popover_texts: HashMap<u32, String>,
+    /// Where each popover's button was last drawn, for the popover to point at.
+    pub(crate) popover_anchors: HashMap<Popover, Bounds>,
     pub(crate) history_modal: bool,
     /// The extension whose logs are open in a modal.
     pub(crate) ext_logs: Option<String>,
     /// Links from other apps waiting for the user to pick a profile.
     pub(crate) pending_links: Vec<String>,
-    pub(crate) history_query: Entity<InputState>,
     /// The bookmark editor: (bookmark id, pinned); no id adds a new pinned site.
     pub(crate) bookmark_edit: Option<(Option<String>, bool)>,
-    pub(crate) bookmark_title: Entity<InputState>,
-    pub(crate) bookmark_url: Entity<InputState>,
-    pub(crate) focus_history: bool,
     /// Icon and color picked in the new-profile modal while it is open.
     pub(crate) new_profile: Option<(String, String)>,
-    pub(crate) new_profile_input: Entity<InputState>,
     /// Live (received, total) bytes per download id, fed by the download threads.
     pub(crate) download_progress: HashMap<String, (u64, Option<u64>)>,
-    /// A finished download pressed in the downloads popover: (path, press position), until it moves far enough to drag.
-    pub(crate) download_drag: Option<(String, gpui::Point<Pixels>)>,
-    /// Right-click menu on a rail profile: (profile id, index, click position).
-    pub(crate) rail_menu: Option<(String, usize, gpui::Point<Pixels>)>,
-    /// Right-click menu on a tab pill: (tab id, click position).
-    pub(crate) tab_menu: Option<(String, gpui::Point<Pixels>)>,
-    /// Right-click menu on a terminal: (tab id, click position).
-    pub(crate) term_menu: Option<(String, gpui::Point<Pixels>)>,
-    /// The screenshot button's menu: (tab id, where it was clicked).
-    pub(crate) shot_menu: Option<(String, gpui::Point<Pixels>)>,
+    /// What each row of the native menu last shown runs, by index; `None` for separators.
+    pub(crate) menu_actions: Vec<Option<crate::settings::MenuAction>>,
     address_focused: bool,
-    focus_address: bool,
+    pub(crate) focus_address: bool,
     /// The active window shows the editable field (focus requested or held); otherwise a plain pill.
     address_editing: bool,
-    /// The edit was started from the new-tab page's big field, so the input is drawn there instead of the title bar.
-    address_in_page: bool,
     /// A page was clicked while the address was being edited; end the edit on the next render.
     blur_address: bool,
     find_open: bool,
@@ -139,35 +162,29 @@ pub struct BrowserWindow {
     /// Give keys to the active terminal on the next render.
     focus_terminal: bool,
     pub(crate) palette_open: bool,
-    pub(crate) palette_input: Entity<InputState>,
     pub(crate) palette_index: usize,
     /// The bang shown as a pill in the palette; the input then holds only the query.
     pub(crate) palette_bang: Option<&'static (&'static str, &'static str, &'static str)>,
-    pub(crate) focus_palette: bool,
-    chrome: HashMap<String, TabChrome>,
+    pub(crate) chrome: HashMap<String, TabChrome>,
     gesture: Option<Gesture>,
     suppress_window_drag: bool,
-    /// Where the last tab pill was pressed: GPUI turns a 2px wobble into a drag, which must still count as a click.
-    tab_press: Option<gpui::Point<Pixels>>,
-    pub(crate) stage_bounds: Option<gpui::Bounds<Pixels>>,
+    /// Where the last tab pill was pressed: a 2px wobble starts a drag, which must still count as a click.
+    tab_press: Option<Point>,
+    pub(crate) stage_bounds: Option<Bounds>,
     layout_stage: Option<(i32, i32)>,
+    /// When the stage last changed size; layouts are saved once it has settled, and `tick` saves the last one.
+    stage_moved: Instant,
     order: Vec<String>,
-    subscriptions: Vec<Subscription>,
-    pub(crate) status: SharedString,
+    pub(crate) status: String,
     /// Space whose chip is showing the rename field.
-    space_rename: Option<String>,
-    space_input: Entity<InputState>,
+    pub(crate) space_rename: Option<String>,
     /// Camera/microphone request the page is waiting on: (request, origin, kind).
     permission: Option<(u64, String, String)>,
     /// Page dialogs waiting on the user, oldest first; only the first one shows.
     dialogs: Vec<PageDialog>,
-    dialog_input: Entity<InputState>,
-    /// Holds the keys while an alert or confirm shows, so Enter and Escape answer it.
-    dialog_focus: FocusHandle,
-    focus_dialog: bool,
     pub(crate) passwords: PasswordState,
     /// Downloads WebKit is writing, by engine id: (download id in the model, file path).
-    web_downloads: HashMap<u64, (String, String)>,
+    pub(crate) web_downloads: HashMap<u64, (String, String)>,
     attached: bool,
     /// Tabs whose page is playing sound, for the speaker beside their title.
     playing: HashSet<String>,
@@ -180,37 +197,32 @@ pub struct BrowserWindow {
     self_test: Option<SelfTest>,
     cookies_saved: Instant,
     ticks: u32,
-    /// Window dock under the title bar.
-    dock: Tween,
-    /// Pointer over the dock; it stays shut while a window drag is in progress.
-    dock_hovered: bool,
     /// A window carried up to the spaces bar shrinks under the pointer (open = small).
     lift: Tween,
     /// Space chips laid out this frame, so a carried window can be dropped on one.
-    space_chips: Vec<(String, gpui::Bounds<Pixels>)>,
+    pub(crate) space_chips: Vec<(String, Bounds)>,
     /// Rail profiles laid out this frame, so a carried window can be dropped on one.
-    rail_badges: Vec<(String, gpui::Bounds<Pixels>)>,
+    pub(crate) rail_badges: Vec<(String, Bounds)>,
     /// A dropped carried window growing back into place: (tab id, rect it was dropped at, started).
     landing: Option<(String, Frame, Instant)>,
     /// A window closed; re-tile the stage on the next layout pass.
     retile: bool,
     /// Tab pill being dragged and the pointer; drawn here so pages can be cut out beneath it.
-    tab_drag: Option<(browser_core::Tab, gpui::Point<Pixels>)>,
+    tab_drag: Option<(browser_core::Tab, Point)>,
     /// Where tab pills and rail badges were laid out last frame, before any slide offset.
-    slots: HashMap<String, gpui::Bounds<Pixels>>,
+    slots: HashMap<String, Bounds>,
     /// Items sliding into place after a reorder: the offset they start from, and when.
-    slides: HashMap<String, (gpui::Point<Pixels>, Instant)>,
-    /// Where the dragged rail badge was grabbed, so its drop starts from where its preview was drawn.
-    rail_grab: Rc<Cell<gpui::Point<Pixels>>>,
+    slides: HashMap<String, (Point, Instant)>,
     /// Where the dragged tab pill was grabbed, so it stays under the pointer at that spot.
-    tab_grab: Rc<Cell<gpui::Point<Pixels>>>,
+    tab_grab: Rc<Cell<Point>>,
     /// A tab or profile being dragged, and the row it would drop into.
     reorder: Option<Reorder>,
     /// Where a link dragged from a page is over the chrome; applied to the tab rows on the next render.
     link_hover: Option<(f64, f64)>,
-    find: Tween,
+    /// Where the find bar's page sits (window coordinates), for the bar to hang at its top right.
+    find_anchor: Option<LogicalRect>,
     /// Status message shown as a toast, and when it changed.
-    toast: (SharedString, Instant),
+    toast: (String, Instant),
     /// Load bar width for the active tab, and when its load finished (the bar then fades).
     load_bar: f32,
     load_done: Option<Instant>,
@@ -222,12 +234,22 @@ pub struct BrowserWindow {
     finished_url: HashMap<String, String>,
     /// New windows growing in.
     opened: HashMap<String, Instant>,
+    /// Windows flying into the minimized shelf, or back out of it.
+    pub(crate) shelving: HashMap<String, Shelving>,
+    /// Where each minimized window's chip sits on the shelf (window coordinates), kept while one flies.
+    pub(crate) shelf_rects: HashMap<String, LogicalRect>,
+    /// The shelf's window list, popped up above it while the pointer is on either.
+    shelf_pop: Tween,
+    shelf_hovered: bool,
+    /// While the shelf is dragged along the stage's foot: its centre and where the pointer took it, in window coordinates.
+    shelf_drag: Option<(f64, f64)>,
+    /// Since when the shelf has been shrinking away, its last window brought back.
+    shelf_gone: Option<Instant>,
     /// Address bar matches (url or search query, title, is a search) and the one picked with the arrow keys.
-    suggestions: Vec<(String, String, bool)>,
-    suggestion: Option<usize>,
-    /// In-flight search-engine completion fetch; replacing it cancels the stale one.
-    suggest_task: Option<Task<()>>,
-    address_bounds: Option<gpui::Bounds<Pixels>>,
+    pub(crate) suggestions: Vec<(String, String, bool)>,
+    pub(crate) suggestion: Option<usize>,
+    /// Counts search-engine completion fetches; an answer to an older one than the last is dropped.
+    suggest_seq: u64,
     reduce_motion: bool,
     /// Theme variant and accent last applied, so the global theme is only swapped on change.
     applied_theme: String,
@@ -271,12 +293,19 @@ impl Tween {
     }
 }
 
+/// A window flying into the minimized shelf (`into`) or back out of it; the engine animates it once (`started`).
+pub(crate) struct Shelving {
+    into: bool,
+    since: Instant,
+    started: bool,
+}
+
 /// A drag over reorderable rows: tab rows keyed by window, or the profile rail.
 struct Reorder {
     id: String,
-    size: gpui::Size<Pixels>,
+    size: Size,
     /// Where the dragged item's top-left is drawn.
-    at: gpui::Point<Pixels>,
+    at: Point,
     /// The row under the dragged item and its order with a gap for it there; none off every row.
     row: Option<String>,
     order: Vec<String>,
@@ -292,7 +321,9 @@ fn shown_row(state: Option<&Reorder>, key: &str, ids: &[String]) -> Vec<String> 
     }
 }
 
-const RAIL_ROW: &str = "rail";
+/// A tab row's list, item widths, the item hidden, the item cleared and the gap open; see `arrange_list`.
+pub(crate) type Arrangement = (u32, Vec<f64>, Option<usize>, Option<usize>, Option<(usize, f64)>);
+
 /// Stands in for the tab a link dragged from a page would become, so a tab row opens a gap for it.
 const LINK_DROP: &str = "link-drop";
 
@@ -309,137 +340,9 @@ struct SelfTest {
 }
 
 impl BrowserWindow {
-    pub fn new(model: SharedModel, handoff: Option<Handoff>, self_test: bool, started: Instant, cx: &mut Context<Self>) -> Self {
+    pub fn new(model: SharedModel, handoff: Option<Handoff>, self_test: bool, started: Instant, shell: ShellWindow) -> Self {
         let (installs_tx, installs_rx) = mpsc::channel();
-        let ext_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let address = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let find_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let palette_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let space_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let dialog_input = cx.new(InputState::new_singleline);
-        let home_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let ua_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let term_shell_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let name_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let new_profile_input = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let history_query = cx.new(InputState::new_singleline);
-        let settings_query = cx.new(InputState::new_singleline);
-        let bookmark_title = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let bookmark_url = cx.new(|cx| InputState::new_singleline(cx).submit_on(SubmitOn::Enter));
-        let mut subscriptions = vec![
-            cx.subscribe(&address, |this, input, event, cx| match event {
-                InputStateEvent::Submit => {
-                    let raw = input.read(cx).content().to_string();
-                    this.commit_navigation(&raw, cx);
-                }
-                // Focus and Blur are left to `sync_address_focus`: the input sends them only while drawn.
-                InputStateEvent::TextChanged => {
-                    let typed = input.read(cx).content().to_string();
-                    this.update_suggestions(typed, cx);
-                }
-                _ => {}
-            }),
-            cx.subscribe(&palette_input, |this, _, event, cx| {
-                if let InputStateEvent::TextChanged = event {
-                    this.palette_index = 0;
-                    this.absorb_bang(cx);
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&find_input, |this, input, event, cx| match event {
-                InputStateEvent::Submit => this.find_step(false, cx),
-                InputStateEvent::TextChanged => {
-                    let query = input.read(cx).content().to_string();
-                    this.find_fresh(&query);
-                    cx.notify();
-                }
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                _ => {}
-            }),
-            cx.subscribe(&dialog_input, |this, _, event, _| {
-                if let InputStateEvent::Focus = event {
-                    this.engine.focus_chrome();
-                }
-            }),
-            cx.subscribe(&space_input, |this, input, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit | InputStateEvent::Blur => {
-                    if let Some(id) = this.space_rename.take() {
-                        let name = input.read(cx).content().to_string();
-                        this.with_model(|model| { let _ = model.rename_session(&id, &name); });
-                        cx.notify();
-                    }
-                }
-                _ => {}
-            }),
-            cx.subscribe(&home_input, |this, input, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit | InputStateEvent::Blur => {
-                    let value = input.read(cx).content().trim().to_string();
-                    this.set_pref(cx, |s| s.home_page = value);
-                }
-                _ => {}
-            }),
-            cx.subscribe(&ua_input, |this, input, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit | InputStateEvent::Blur => {
-                    let value = input.read(cx).content().trim().to_string();
-                    this.set_pref(cx, |s| s.user_agent = value);
-                }
-                _ => {}
-            }),
-            cx.subscribe(&term_shell_input, |this, input, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit | InputStateEvent::Blur => {
-                    let value = input.read(cx).content().trim().to_string();
-                    this.set_pref(cx, |s| s.terminal_shell = value);
-                }
-                _ => {}
-            }),
-            cx.subscribe(&new_profile_input, |this, _, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit => this.create_new_profile(cx),
-                // Keeps the badge preview in step with the typed name.
-                _ => cx.notify(),
-            }),
-            cx.subscribe(&ext_input, |this, input, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit => {
-                    let raw = input.read(cx).content().to_string();
-                    this.install_from_input(&raw, cx);
-                }
-                _ => {}
-            }),
-            cx.subscribe(&history_query, |this, _, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::TextChanged => cx.notify(),
-                _ => {}
-            }),
-            cx.subscribe(&settings_query, |this, _, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::TextChanged => cx.notify(),
-                _ => {}
-            }),
-            cx.subscribe(&bookmark_title, |this, _, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit => this.save_bookmark_edit(cx),
-                _ => {}
-            }),
-            cx.subscribe(&bookmark_url, |this, _, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit => this.save_bookmark_edit(cx),
-                _ => {}
-            }),
-            cx.subscribe(&name_input, |this, _, event, cx| match event {
-                InputStateEvent::Focus => this.engine.focus_chrome(),
-                InputStateEvent::Submit | InputStateEvent::Blur => this.save_profile_name(cx),
-                _ => {}
-            }),
-        ];
-        let (passwords, password_subscriptions) = PasswordState::new(cx);
-        subscriptions.extend(password_subscriptions);
-        // The update status lives app-wide; every window's title bar shows "Restart to Update".
-        subscriptions.push(cx.observe_global::<crate::update::Updates>(|_, cx| cx.notify()));
+        let passwords = PasswordState::default();
         let (detached, tab_window, extensions, pages, chrome) = match handoff {
             Some(handoff) => (Some(handoff.session), handoff.tab_window, Some(handoff.extensions), handoff.pages, handoff.chrome),
             None => (None, false, None, Vec::new(), HashMap::new()),
@@ -447,56 +350,59 @@ impl BrowserWindow {
         let mut view = Self {
             model: WindowModel { shared: model, detached },
             space_drag: None,
-            gesture_focus: cx.focus_handle(),
+            shell,
+            scheduled: Cell::new(false),
             recording: None,
-            shortcut_focus: cx.focus_handle(),
             tiles: HashMap::new(),
             tab_window,
             close_window: false,
             engine: MacEngine::new(extensions),
-            ext_input,
             ext_meta: HashMap::new(),
             ext_prompts: Vec::new(),
             installing: Vec::new(),
             installs_tx,
             installs_rx,
             ext_active: None,
-            address,
-            find_input,
-            home_input,
-            ua_input,
-            term_font_picker: None,
-            ui_font_picker: None,
-            term_shell_input,
-            name_input,
             settings_open: false,
             settings_section: SettingsSection::Profiles,
-            settings_query,
             settings_note: None,
             settings_profile: None,
             delete_prompt: None,
+            confirm: None,
             overlay_rects: Vec::new(),
-            rail_menu: None,
-            tab_menu: None,
-            term_menu: None,
-            shot_menu: None,
+            menu_actions: Vec::new(),
             popover: None,
-            popover_dismissed: None,
+            popover_actions: Vec::new(),
+            sheet_actions: Vec::new(),
+            window_actions: Vec::new(),
+            panel_actions: Vec::new(),
+            list_actions: Vec::new(),
+            home_actions: Vec::new(),
+            bar_actions: Vec::new(),
+            merge_requested: false,
+            native_input: Vec::new(),
+            drag_items: Vec::new(),
+            reorder_lists: Vec::new(),
+            list_arrangements: Vec::new(),
+            tab_landing: None,
+            address_caret: false,
+            home_caret: None,
+            edit_in_strip: false,
+            space_caret: false,
+            spaces_w: 0.,
+            space_drag_at: None,
+            page_sizes: HashMap::new(),
+            find_actions: Vec::new(),
+            popover_texts: HashMap::new(),
+            popover_anchors: HashMap::new(),
             history_modal: false,
             ext_logs: None,
             pending_links: Vec::new(),
-            history_query,
             bookmark_edit: None,
-            bookmark_title,
-            bookmark_url,
-            focus_history: false,
             new_profile: None,
-            new_profile_input,
             download_progress: HashMap::new(),
-            download_drag: None,
             address_focused: false,
             focus_address: false,
-            address_in_page: false,
             address_editing: false,
             blur_address: false,
             find_open: false,
@@ -506,27 +412,21 @@ impl BrowserWindow {
             focus_find: false,
             focus_terminal: false,
             palette_open: false,
-            palette_input,
             palette_index: 0,
             palette_bang: None,
-            focus_palette: false,
             chrome,
             gesture: None,
             suppress_window_drag: false,
             tab_press: None,
             stage_bounds: None,
             layout_stage: None,
+            stage_moved: Instant::now(),
             order: Vec::new(),
-            subscriptions,
             passwords,
             status: "Ready".into(),
             space_rename: None,
-            space_input,
             permission: None,
             dialogs: Vec::new(),
-            dialog_input,
-            dialog_focus: cx.focus_handle(),
-            focus_dialog: false,
             web_downloads: HashMap::new(),
             attached: false,
             playing: HashSet::new(),
@@ -545,8 +445,6 @@ impl BrowserWindow {
             }),
             cookies_saved: Instant::now(),
             ticks: 0,
-            dock: Tween::new(false),
-            dock_hovered: false,
             lift: Tween::new(false),
             space_chips: Vec::new(),
             rail_badges: Vec::new(),
@@ -555,11 +453,10 @@ impl BrowserWindow {
             tab_drag: None,
             slots: HashMap::new(),
             slides: HashMap::new(),
-            rail_grab: Rc::default(),
             tab_grab: Rc::default(),
             reorder: None,
             link_hover: None,
-            find: Tween::new(false),
+            find_anchor: None,
             toast: ("Ready".into(), Instant::now() - TOAST_LIFE),
             load_bar: 0.0,
             load_done: None,
@@ -567,10 +464,15 @@ impl BrowserWindow {
             http_fallback: HashMap::new(),
             finished_url: HashMap::new(),
             opened: HashMap::new(),
+            shelving: HashMap::new(),
+            shelf_rects: HashMap::new(),
+            shelf_pop: Tween::new(false),
+            shelf_hovered: false,
+            shelf_drag: None,
+            shelf_gone: None,
             suggestions: Vec::new(),
             suggestion: None,
-            suggest_task: None,
-            address_bounds: None,
+            suggest_seq: 0,
             reduce_motion: false,
             applied_theme: String::new(),
         };
@@ -600,29 +502,21 @@ impl BrowserWindow {
         }
         view.sync_permissions();
         let url = view.model.lock().active_tab().map(|tab| tab.url.clone()).unwrap_or_else(|| "nxbrowser://home".into());
-        view.address.update(cx, |input, cx| input.set_content_silent(url.clone(), cx));
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(TICK).await;
-                if this.update(cx, |view, cx| view.tick(cx)).is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+        view.set_typed(crate::native::ADDRESS_QUERY, url.clone());
+        crate::every(view.shell.number(), TICK, BrowserWindow::tick);
         view
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        let mut changed = self.drain(cx);
+    fn tick(&mut self) {
+        let mut changed = self.drain();
         self.warm_tabs();
-        changed |= self.sync_terminals(cx);
+        changed |= self.sync_terminals();
         while let Ok((id, result)) = self.installs_rx.try_recv() {
             changed = true;
             self.installing.retain(|pending| pending != &id);
             match result {
-                Ok(path) => self.add_extension(&id, &path, "store"),
-                Err(error) => self.status = format!("Install failed: {error}").into(),
+                Ok(path) => self.approve_extension(id, path, "store"),
+                Err(error) => self.status = install_error(&error),
             }
         }
         if self.model.detached.is_some() {
@@ -639,17 +533,20 @@ impl BrowserWindow {
         }
         if let Some(id) = self.engine.take_page_click() {
             changed = true;
-            // Page clicks never reach GPUI, so whichever input had GPUI focus would keep it. A later click on
-            // that input then fires no Focus event, the chrome never takes first responder, and keys go to the page.
+            // A click on a page ends an address edit.
             self.blur_address = true;
-            cx.notify();
-            self.close_palette(cx);
-            self.close_menus();
+            self.notify();
+            self.close_palette();
             let already = self.order.last().map(String::as_str) == Some(id.as_str())
                 && self.active_tab_id().as_deref() == Some(id.as_str());
             if !already {
-                self.focus_window(&id, cx);
+                self.focus_window(&id);
             }
+        }
+        // A resize ends without a frame of its own: the layout it left is saved here once the stage settles.
+        if self.stage_moved.elapsed() < STAGE_SETTLE + TICK {
+            let tabs = self.model.lock().session_tabs().into_iter().cloned().collect::<Vec<_>>();
+            self.save_layouts(&tabs);
         }
         // Catches logins done without a page load (XHR); finished loads save right away.
         if self.cookies_saved.elapsed() > Duration::from_secs(10) {
@@ -663,30 +560,29 @@ impl BrowserWindow {
         self.ticks = self.ticks.wrapping_add(1);
         // Extension errors have no change event; they only show in the popover, so poll them while it is open.
         if changed || self.self_test.is_some() || (self.popover == Some(Popover::Extensions) && self.ticks.is_multiple_of(4)) {
-            cx.notify();
+            self.notify();
         }
     }
 
     /// Copies each terminal's title and folder into its tab, closes tabs whose shell exited,
     /// and ends shells whose tab is gone; true if anything changed.
-    fn sync_terminals(&mut self, cx: &mut Context<Self>) -> bool {
+    fn sync_terminals(&mut self) -> bool {
         let tabs = self.model.lock().session_tabs().into_iter().filter(|tab| is_terminal(&tab.url)).cloned().collect::<Vec<_>>();
         let mut changed = false;
         let mut exited = Vec::new();
         let mut links = Vec::new();
         let active = self.active_tab_id();
         for tab in tabs {
-            let Some(view) = terminal::get(&tab.id, cx) else {
+            let Some(view) = terminal::get(&tab.id) else {
                 continue;
             };
             let seen = active.as_deref() == Some(tab.id.as_str());
-            let (url, agent_changed) = view.update(cx, |view, _| (view.open_url.take(), view.refresh_agent(seen)));
-            changed |= agent_changed;
-            if let Some(url) = url {
+            let mut view = view.borrow_mut();
+            changed |= view.refresh_agent(seen);
+            if let Some(url) = view.open_url.take() {
                 links.push((tab.id.clone(), url));
             }
-            let view = view.read(cx);
-            if view.exited {
+            if view.exited && !view.keep_open {
                 exited.push(tab.id.clone());
                 continue;
             }
@@ -703,14 +599,14 @@ impl BrowserWindow {
         }
         for (id, url) in links {
             changed = true;
-            self.open_from(&id, &url, cx);
+            self.open_from(&id, &url);
         }
         if !exited.is_empty() {
             changed = true;
-            self.close_tabs(exited, cx);
+            self.close_tabs(exited);
         }
         let live = self.model.lock().tabs.iter().filter(|tab| is_terminal(&tab.url)).map(|tab| tab.id.clone()).collect::<Vec<_>>();
-        terminal::retain(|id| live.iter().any(|live| live == id), cx);
+        terminal::retain(|id| live.iter().any(|live| live == id));
         changed
     }
 
@@ -720,7 +616,7 @@ impl BrowserWindow {
     }
 
     /// Applies queued model effects, download updates and engine events; true if any arrived.
-    fn drain(&mut self, cx: &mut Context<Self>) -> bool {
+    fn drain(&mut self) -> bool {
         let effects = self.model.lock().take_effects();
         let mut changed = !effects.is_empty();
         self.apply(effects);
@@ -735,8 +631,9 @@ impl BrowserWindow {
         }
         changed |= !events.is_empty();
         for event in events {
-            self.on_event(event, cx);
+            self.on_event(event);
         }
+        changed |= self.promote_password_update();
         let suspend = self.model.lock().tabs_due_for_suspension();
         if suspend.is_empty() {
             return changed;
@@ -749,8 +646,8 @@ impl BrowserWindow {
             let hidden = entry.is_some_and(|chrome| chrome.minimized) || (maximized && !entry.is_some_and(|chrome| chrome.maximized)) || !self.is_front(&tab_id);
             let popup_in_front = self.openers.iter().any(|(child, opener)| opener == &tab_id && self.is_front(child));
             let mut model = self.model.lock();
-            // Audible or capturing tabs stay live so background audio and calls don't cut out.
-            let busy = self.playing.contains(&tab_id) || self.capturing.contains_key(&tab_id);
+            // Audible or capturing tabs stay live so background audio and calls don't cut out; edited ones keep their text.
+            let busy = self.playing.contains(&tab_id) || self.capturing.contains_key(&tab_id) || self.engine.has_edits(&tab_id);
             if hidden && !popup_in_front && !busy {
                 changed |= model.mark_suspended(&tab_id).is_ok();
             } else {
@@ -763,7 +660,7 @@ impl BrowserWindow {
         changed
     }
 
-    fn on_event(&mut self, event: EngineEvent, cx: &mut Context<Self>) {
+    fn on_event(&mut self, event: EngineEvent) {
         match event {
             EngineEvent::Navigated { tab_id, url, title, loading } => {
                 // Title-only reports (unread counters, timers) re-send the finished URL; they need no cookie save or icon probe.
@@ -779,7 +676,7 @@ impl BrowserWindow {
                 let active = self.model.lock().active_tab().map(|tab| tab.id.clone());
                 if active.as_deref() == Some(tab_id.as_str()) && !self.address_focused && !url.is_empty() {
                     let shown = if is_blank(&url) { String::new() } else { url.clone() };
-                    self.address.update(cx, |input, cx| input.set_content_silent(shown, cx));
+                    self.set_typed(crate::native::ADDRESS_QUERY, shown);
                 }
                 if is_web(&url) {
                     let zoom = self.model.lock().settings.zoom_for(&site_glyph(&url).1);
@@ -800,22 +697,26 @@ impl BrowserWindow {
                     let _ = self.engine.navigate(&tab_id, &http);
                 } else if self.active_tab_id().as_deref() == Some(tab_id.as_str()) {
                     // Other tabs show their failure in the page; a toast over this one would point at the wrong page.
-                    self.status = message.into();
+                    self.status = message;
                 }
             }
-            EngineEvent::Download { url, filename, download, .. } => self.start_download(download, &url, &filename, cx),
+            EngineEvent::Download { url, filename, download, .. } => self.start_download(download, &url, &filename),
             EngineEvent::DownloadDone { download, bytes, error } => {
                 // Unknown ids are downloads cancelled before they were recorded.
                 if let Some((id, path)) = self.web_downloads.remove(&download) {
-                    let status = error.map_or_else(|| "done".to_string(), |error| format!("error: {error}"));
+                    let status = error.as_ref().map_or_else(|| "done".to_string(), |error| format!("error: {error}"));
                     self.download_progress.insert(id.clone(), (bytes, Some(bytes)));
                     let _ = self.model.lock().update_download(&id, &status, &path);
-                    self.status = format!("Download {status}").into();
+                    let name = std::path::Path::new(&path).file_name().map_or_else(|| "Download".to_string(), |name| format!("“{}”", name.to_string_lossy()));
+                    self.status = match error {
+                        None => format!("{name} downloaded"),
+                        Some(_) => format!("{name} couldn't be downloaded"),
+                    };
                 }
             }
             EngineEvent::Screenshot { path, error } => {
                 self.status = match error {
-                    Some(error) => format!("Screenshot failed: {error}").into(),
+                    Some(error) => format!("Screenshot failed: {error}"),
                     None => {
                         let id = Uuid::new_v4().to_string();
                         let model = self.model.lock();
@@ -830,20 +731,20 @@ impl BrowserWindow {
                 if let Some((older, _, _)) = self.permission.replace((request, origin, kind)) {
                     self.engine.answer_permission(older, false);
                 }
-                cx.notify();
+                self.notify();
             }
-            EngineEvent::Passwords { tab_id, origin, request, message } => self.on_password_message(&tab_id, &origin, request, &message, cx),
+            EngineEvent::Passwords { tab_id, origin, request, message } => self.on_password_message(&tab_id, &origin, request, &message),
             EngineEvent::OpenInNewTab { url, from } => {
-                // `chrome.sidePanel.open()` arrives here as a plain `tabs.create` of the panel page.
-                let panel = self.ext_meta.keys().find(|id| self.panel_url(id).as_deref() == Some(url.as_str())).cloned();
+                // `chrome.sidePanel.open()` arrives here as a `tabs.create` the engine knows for a panel.
+                let panel = self.engine.extensions().panel_owner(&url);
                 // A side panel's links get a regular window, not a tab squeezed into the panel.
                 let from = from.filter(|id| !self.chrome.get(id).is_some_and(|chrome| chrome.panel.is_some()));
                 match (panel, from) {
-                    (Some(id), _) => self.open_extension_panel(&id, &url, cx),
-                    (None, Some(from)) => self.open_from(&from, &url, cx),
+                    (Some(id), _) => self.open_extension_panel(&id, &url),
+                    (None, Some(from)) => self.open_from(&from, &url),
                     (None, None) => {
                         if let Ok(id) = self.with_model(|model| model.create_tab(&url)) {
-                            self.focus_window(&id, cx);
+                            self.focus_window(&id);
                         }
                     }
                 }
@@ -851,9 +752,9 @@ impl BrowserWindow {
             EngineEvent::Dialog { tab_id, origin, kind, message, default, request } => {
                 self.dialogs.push(PageDialog { tab_id, origin, kind, message, default, request });
                 if self.dialogs.len() == 1 {
-                    self.raise_dialog(cx);
+                    self.raise_dialog();
                 }
-                cx.notify();
+                self.notify();
             }
             EngineEvent::Eval { tab_id, token, value } if token == "find-count" => {
                 if tab_id == self.find_tab {
@@ -879,47 +780,185 @@ impl BrowserWindow {
                     }
                 }
             }
-            EngineEvent::Shortcut(shortcut) => self.on_shortcut(shortcut, cx),
+            EngineEvent::Shortcut(shortcut) => self.on_shortcut(shortcut),
+            EngineEvent::PopoverAction(action) => {
+                use crate::native::{BAR_BASE, FIND_BASE, HOME_BASE, LIST_BASE, PANEL_BASE, SHEET_BASE, WINDOW_BASE};
+                let (slot, base) = match action {
+                    BAR_BASE.. => (&mut self.bar_actions, BAR_BASE),
+                    HOME_BASE.. => (&mut self.home_actions, HOME_BASE),
+                    FIND_BASE.. => (&mut self.find_actions, FIND_BASE),
+                    LIST_BASE.. => (&mut self.list_actions, LIST_BASE),
+                    PANEL_BASE.. => (&mut self.panel_actions, PANEL_BASE),
+                    WINDOW_BASE.. => (&mut self.window_actions, WINDOW_BASE),
+                    SHEET_BASE.. => (&mut self.sheet_actions, SHEET_BASE),
+                    _ => (&mut self.popover_actions, 0),
+                };
+                // Taken while it runs, as it gets `self` mutably.
+                let actions = std::mem::take(slot);
+                if let Some(run) = actions.get((action - base) as usize) {
+                    run(self);
+                    self.notify();
+                }
+                let slot = match action {
+                    BAR_BASE.. => &mut self.bar_actions,
+                    HOME_BASE.. => &mut self.home_actions,
+                    FIND_BASE.. => &mut self.find_actions,
+                    LIST_BASE.. => &mut self.list_actions,
+                    PANEL_BASE.. => &mut self.panel_actions,
+                    WINDOW_BASE.. => &mut self.window_actions,
+                    SHEET_BASE.. => &mut self.sheet_actions,
+                    _ => &mut self.popover_actions,
+                };
+                // Unless running it rebuilt the window, which registered fresh handlers.
+                if slot.is_empty() {
+                    *slot = actions;
+                }
+            }
+            EngineEvent::TerminalMenu { tab_id, x, y } => self.open_term_menu(tab_id, point(x as f32, y as f32)),
+            EngineEvent::NativeWindowClosed => {
+                if self.settings_open {
+                    self.toggle_settings();
+                }
+            }
+            EngineEvent::RecordedKey(keys) => self.record_key(&keys),
+            EngineEvent::PopoverKey { field, key } if field == crate::native::FIND_QUERY => self.find_key(&key),
+            EngineEvent::PopoverKey { field, key } if field == crate::native::HOME_QUERY => self.home_key(&key),
+            EngineEvent::PopoverKey { field, key } if field == crate::native::ADDRESS_QUERY => self.address_key(&key),
+            // Only the address field cares that a field lost the caret.
+            EngineEvent::PopoverKey { key, .. } if key == "blur" => {}
+            EngineEvent::PopoverKey { key, .. } => self.palette_key(&key),
+            EngineEvent::ListReorder { list, from, to } if list == crate::rail::RAIL_LIST => self.reorder_rail(from, to),
+            EngineEvent::ListReorder { list, from, to } => {
+                self.reorder_list(list, from, to);
+            }
+            EngineEvent::WindowGesture { key, phase, x, y, edges, shift } => {
+                self.native_input.push(NativeInput::Gesture { key, phase, at: point(x as f32, y as f32), edges, shift });
+                self.notify();
+            }
+            EngineEvent::ItemDrag { id, phase, x, y } => {
+                self.native_input.push(NativeInput::Drag { id, phase, at: point(x as f32, y as f32) });
+                self.notify();
+            }
+            EngineEvent::PanelClosed => {
+                if self.palette_open {
+                    self.palette_open = false;
+                    self.focus_active_content();
+                    self.notify();
+                }
+            }
+            EngineEvent::PopoverText { field, text } => {
+                let grew = self.popover_texts.get(&field).is_none_or(|old| text.len() > old.len());
+                self.popover_texts.insert(field, text);
+                if field == crate::native::HOME_QUERY || field == crate::native::ADDRESS_QUERY {
+                    self.suggestion = None;
+                    self.update_suggestions(self.typed(field));
+                    // Typing (not deleting) a site's start picks the site, so Enter goes there instead of searching.
+                    if grew {
+                        let typed = self.typed(field);
+                        let site = host_completion(&typed, self.suggestions.iter().filter(|(_, _, search)| !search).map(|(url, _, _)| url.as_str()));
+                        if let Some(site) = site {
+                            let host = site.split("://").nth(1).unwrap_or_default().trim_end_matches('/').to_string();
+                            self.suggestions.retain(|(url, _, _)| *url != site);
+                            self.suggestions.insert(0, (site, host, false));
+                            self.suggestion = Some(0);
+                        }
+                    }
+                }
+                if field == crate::native::PALETTE_QUERY {
+                    self.palette_index = 0;
+                    self.absorb_bang();
+                }
+                if field == crate::native::FIND_QUERY {
+                    let query = self.typed(field);
+                    self.find_fresh(&query);
+                }
+                // Sheets that show what is typed (the new profile's badge, history's matches) follow it.
+                self.notify();
+            }
+            EngineEvent::PopoverClosed => {
+                if !self.engine.popover_shown() {
+                    // With no title-bar popover open, the one that closed was the save-password offer: not now.
+                    if self.popover.take().is_none() {
+                        self.passwords.prompt = None;
+                    }
+                    self.popover_texts.remove(&crate::extensions::EXT_FIELD);
+                    self.notify();
+                }
+            }
+            EngineEvent::MenuPick(index) => {
+                if let Some(Some(run)) = std::mem::take(&mut self.menu_actions).get(index) {
+                    run(self);
+                    self.notify();
+                }
+            }
             // Torn-off windows share the main window's extensions but not its event channel; repaint their badges too.
-            EngineEvent::ExtensionChanged { .. } => cx.refresh_windows(),
+            EngineEvent::ExtensionChanged { .. } => crate::notify_all(),
             EngineEvent::ExtensionPrompt { prompt, id, request } => {
                 self.ext_prompts.push((prompt, id, request));
                 self.popover = Some(Popover::Extensions);
             }
-            EngineEvent::ActivateTab { tab_id } => self.focus_window(&tab_id, cx),
-            EngineEvent::CloseTab { tab_id } => self.close_tabs(vec![tab_id], cx),
+            EngineEvent::StoreButton { id, install, request } => {
+                if install && self.store_state(&id) == "available" {
+                    self.install_from_store(id.clone());
+                }
+                self.engine.answer_script(request, &format!("\"{}\"", self.store_state(&id)));
+            }
+            EngineEvent::ExtensionQuery { query, store, request } => {
+                let answer = {
+                    let model = self.model.lock();
+                    let profile = model.profiles.iter().find(|profile| profile.data_store_id == store).map(|profile| profile.id.clone());
+                    let request = serde_json::from_str(&request).unwrap_or_default();
+                    match profile {
+                        Some(profile) => model.extension_data(&profile, &request).map(|data| data.to_string()).map_err(|error| format!("{error:#}")),
+                        None => Err("This profile is gone.".into()),
+                    }
+                };
+                self.engine.extensions().answer_query(query, answer);
+            }
+            EngineEvent::ActivateTab { tab_id } => self.focus_window(&tab_id),
+            // The page agreed to close (or closed itself): don't ask it again.
+            EngineEvent::CloseTab { tab_id } => self.close_tabs_now(vec![tab_id]),
             EngineEvent::LinkDrag { at } => {
                 self.link_hover = at;
                 if at.is_none() {
                     self.reorder = self.reorder.take().filter(|state| state.id != LINK_DROP);
                 }
-                cx.notify();
+                self.notify();
             }
             EngineEvent::LinkDrop { url, at } => {
                 self.link_hover = None;
-                self.drop_link(&url, at, cx);
+                self.drop_link(&url, at);
             }
-            EngineEvent::Peek { url } => self.open_peek(&url, cx),
+            EngineEvent::Peek { url } => self.open_peek(&url),
+            EngineEvent::OpenLink { url, from, background } => {
+                self.open_from(&from, &url);
+                if background {
+                    self.focus_window(&from);
+                }
+            }
             EngineEvent::Audio { tab_id, playing } => {
                 if playing { self.playing.insert(tab_id) } else { self.playing.remove(&tab_id) };
-                cx.notify();
+                self.notify();
             }
             EngineEvent::Capture { tab_id, camera, microphone } => {
                 if camera || microphone { self.capturing.insert(tab_id, (camera, microphone)) } else { self.capturing.remove(&tab_id) };
-                cx.notify();
+                self.notify();
             }
         }
     }
 
-    pub(crate) fn on_shortcut(&mut self, shortcut: Shortcut, cx: &mut Context<Self>) {
+    pub(crate) fn on_shortcut(&mut self, shortcut: Shortcut) {
         match shortcut {
             Shortcut::NewTab => match self.active_tab_id() {
-                Some(id) => self.new_tab_in(&id, None, cx),
-                None => self.with_model(|model| { let _ = model.create_tab(&model.settings.new_tab_url()); }),
+                Some(id) => self.new_tab_in(&id, None),
+                None => {
+                    let url = self.new_tab_url();
+                    self.with_model(|model| { let _ = model.create_tab(&url); });
+                }
             },
             Shortcut::CloseTab => {
                 if let Some(id) = self.active_tab_id() {
-                    self.close_tabs(vec![id], cx);
+                    self.close_tabs(vec![id]);
                 }
             }
             // A terminal's address pill is not editable.
@@ -928,10 +967,10 @@ impl BrowserWindow {
                 // Opens beside the active tab, in the active terminal's folder if there is one.
                 let url = self.model.lock().active_tab().map(|tab| tab.url.clone()).filter(|url| is_terminal(url)).unwrap_or_else(|| TERMINAL_URL.into());
                 match self.active_tab_id() {
-                    Some(id) => self.new_tab_in(&id, Some(&url), cx),
+                    Some(id) => self.new_tab_in(&id, Some(&url)),
                     None => {
                         if let Ok(id) = self.with_model(|model| model.create_tab(&url)) {
-                            self.focus_window(&id, cx);
+                            self.focus_window(&id);
                         }
                     }
                 }
@@ -939,11 +978,11 @@ impl BrowserWindow {
             Shortcut::Reload => self.reload(),
             Shortcut::Back => self.back(),
             Shortcut::Forward => self.forward(),
-            Shortcut::Find => self.open_find(cx),
+            Shortcut::Find => self.open_find(),
             Shortcut::Bookmark => self.bookmark(),
-            Shortcut::Settings => self.toggle_settings(cx),
+            Shortcut::Settings => self.toggle_settings(),
             Shortcut::ReopenTab => match self.with_model(|model| model.reopen_closed()) {
-                Ok(Some(id)) => self.focus_window(&id, cx),
+                Ok(Some(id)) => self.reopened(&id),
                 _ => self.status = "No recently closed tabs".into(),
             },
             Shortcut::ZoomIn => self.zoom(1),
@@ -953,7 +992,7 @@ impl BrowserWindow {
                 let ids = self.model.lock().session_tabs().iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
                 let pick = if n == 9 { ids.last() } else { ids.get(n - 1) };
                 if let Some(id) = pick.cloned() {
-                    self.focus_window(&id, cx);
+                    self.focus_window(&id);
                 }
             }
             Shortcut::NextTab | Shortcut::PrevTab => {
@@ -961,7 +1000,7 @@ impl BrowserWindow {
                 let at = self.active_tab_id().and_then(|id| ids.iter().position(|other| *other == id)).unwrap_or(0);
                 let step = if matches!(shortcut, Shortcut::NextTab) { 1 } else { ids.len().saturating_sub(1) };
                 if let Some(id) = ids.get((at + step) % ids.len().max(1)).cloned() {
-                    self.focus_window(&id, cx);
+                    self.focus_window(&id);
                 }
             }
             Shortcut::Print => {
@@ -986,10 +1025,10 @@ impl BrowserWindow {
                     }
                 }
             }
-            Shortcut::CommandPalette => self.open_palette(cx),
+            Shortcut::CommandPalette => self.open_palette(),
             Shortcut::Dismiss => {
                 if let Some(id) = self.active_tab_id().filter(|id| self.chrome.get(id).is_some_and(|chrome| chrome.peek)) {
-                    self.close_tabs(vec![id], cx);
+                    self.close_tabs(vec![id]);
                 }
             }
             Shortcut::TileWindows => {
@@ -1011,23 +1050,23 @@ impl BrowserWindow {
             }
             Shortcut::FocusWindow(dir) => {
                 if let Some(id) = self.window_toward(dir) {
-                    self.focus_window(&id, cx);
+                    self.focus_window(&id);
                 }
             }
-            Shortcut::MoveWindow(dir) => self.move_window(dir, cx),
+            Shortcut::MoveWindow(dir) => self.move_window(dir),
             Shortcut::CloseWindow => {
                 if let Some(id) = self.active_tab_id() {
-                    self.close_window(&id, cx);
+                    self.close_window(&id);
                 }
             }
             Shortcut::MaximizeWindow => {
                 if let Some(id) = self.active_tab_id() {
-                    self.toggle_maximize(&id, cx);
+                    self.toggle_maximize(&id);
                 }
             }
             Shortcut::MinimizeWindow => {
                 if let Some(id) = self.active_tab_id() {
-                    self.minimize_window(&id, cx);
+                    self.minimize_window(&id);
                 }
             }
             Shortcut::NextSpace => self.step_space(1),
@@ -1037,24 +1076,24 @@ impl BrowserWindow {
                     self.with_model(|model| { let _ = model.create_session(); });
                 }
             }
-            Shortcut::History => self.open_history_modal(cx),
+            Shortcut::History => self.open_history_modal(),
             Shortcut::Downloads | Shortcut::Bookmarks => {
                 let popover = if shortcut == Shortcut::Downloads { Popover::Downloads } else { Popover::Bookmarks };
                 self.popover = (self.popover != Some(popover)).then_some(popover);
             }
             Shortcut::CopyUrl => {
                 if let Some(url) = self.model.lock().active_tab().map(|tab| tab.url.clone()) {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                    browser_engine_macos::set_clipboard_text(&url);
                     self.status = "Copied page address".into();
                 }
             }
             Shortcut::ClearTerminal => {
-                if let Some(view) = self.active_tab_id().and_then(|id| terminal::get(&id, cx)) {
-                    view.update(cx, |view, cx| view.clear(cx));
+                if let Some(view) = self.active_tab_id().and_then(|id| terminal::get(&id)) {
+                    view.borrow_mut().clear();
                 }
             }
         }
-        self.refresh_url(cx);
+        self.refresh_url();
     }
 
     pub(crate) fn with_model<T>(&mut self, f: impl FnOnce(&mut Model) -> T) -> T {
@@ -1152,7 +1191,8 @@ impl BrowserWindow {
             self.engine.extensions().unload(id);
             return;
         };
-        if source == "store" {
+        // Packages we unpacked ourselves are patched where they are; picked folders run from a patched copy.
+        if source == "store" || source == "file" {
             if let Err(error) = patch_missing_apis(&path) {
                 eprintln!("could not add API polyfill to {id}: {error}");
             }
@@ -1173,30 +1213,45 @@ impl BrowserWindow {
         }
     }
 
+    /// Shows what a downloaded extension may do before adding it.
+    // shortcut: a declined download stays in the extensions folder until the next install of it overwrites it.
+    fn approve_extension(&mut self, id: String, path: std::path::PathBuf, source: &'static str) {
+        let manifest = match read_manifest(&path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.status = format!("Not an extension: {error}");
+                return;
+            }
+        };
+        let summary = browser_extensions::install_summary(&manifest.permissions);
+        self.ask_approve(format!("Add “{}”?", manifest.name), summary, "Add Extension", move |this| this.add_extension(&id, &path, source));
+    }
+
     fn add_extension(&mut self, id: &str, path: &std::path::Path, source: &str) {
         let manifest = match read_manifest(path) {
             Ok(manifest) => manifest,
             Err(error) => {
-                self.status = format!("Not an extension: {error}").into();
+                self.status = format!("Not an extension: {error}");
                 return;
             }
         };
         let _ = self.model.lock().upsert_extension(id, &manifest.name, path, source);
         self.sync_extension(id);
-        self.status = format!("Installed {}", manifest.name).into();
+        self.status = format!("Installed {}", manifest.name);
         self.popover = Some(Popover::Extensions);
     }
 
     /// Installs from a Chrome Web Store URL or extension id, downloading on a background thread.
-    pub(crate) fn install_from_input(&mut self, raw: &str, cx: &mut Context<Self>) {
+    pub(crate) fn install_from_input(&mut self, raw: &str) {
         let Some(id) = store_id(raw) else {
             self.status = "Paste a Chrome Web Store link or a 32-letter extension id".into();
-            cx.notify();
+            self.notify();
             return;
         };
-        self.ext_input.update(cx, |input, cx| input.set_content_silent(String::new(), cx));
+        self.popover_texts.remove(&crate::extensions::EXT_FIELD);
+        self.engine.set_popover_field(crate::extensions::EXT_FIELD, "");
         self.install_from_store(id);
-        cx.notify();
+        self.notify();
     }
 
     pub(crate) fn install_from_store(&mut self, id: String) {
@@ -1212,22 +1267,45 @@ impl BrowserWindow {
         });
     }
 
-    pub(crate) fn load_unpacked(&mut self, cx: &mut Context<Self>) {
-        // gpui's sheet, not runModal: a modal loop inside a gpui handler lets its timers re-enter and abort.
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, multiple: false, prompt: None });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            let _ = this.update(cx, |this, cx| {
-                if path.join("manifest.json").is_file() {
-                    this.add_extension(&local_id(&path), &path, "unpacked");
+    /// An unpacked folder, or a `.crx`/`.zip` package installed like a store download.
+    pub(crate) fn load_unpacked(&mut self) {
+        let no = self.shell.number();
+        browser_engine_macos::choose_folder_or_file(no, move |path| {
+            let Some(path) = path else { return };
+            crate::update(no, |this| {
+                if path.is_file() {
+                    this.install_package(&path);
+                } else if path.join("manifest.json").is_file() {
+                    let id = local_id(&path);
+                    // A manifest `key` can name any extension's id; one installed from elsewhere keeps its storage and native hosts.
+                    let taken = this.model.lock().installed_extensions().unwrap_or_default().into_iter().any(|(other, at, _)| other == id && at != path);
+                    if taken {
+                        this.status = "An extension with this id is already installed; remove it first".into();
+                    } else {
+                        this.add_extension(&id, &path, "unpacked");
+                    }
                 } else {
                     this.status = "That folder has no manifest.json".into();
                 }
-                cx.notify();
+                this.notify();
             });
-        })
-        .detach();
+        });
+    }
+
+    /// Unpacked into our folder under an id made from its path. Never the id in its CRX header: nothing checks that
+    /// against the signature, so a crafted package could take over an installed extension's folder, storage and native hosts.
+    fn install_package(&mut self, path: &std::path::Path) {
+        // shortcut: unpacks on the main thread; local packages are small, move to `installs_tx` if one stalls.
+        let installed = std::fs::read(path).map_err(anyhow::Error::from).and_then(|bytes| {
+            let id = local_id(path);
+            let dest = app_support_dir().join("extensions").join(&id);
+            unpack_crx(&bytes, &dest)?;
+            Ok((id, dest))
+        });
+        match installed {
+            Ok((id, dest)) => self.approve_extension(id, dest, "file"),
+            Err(error) => self.status = format!("Could not install that file: {error:#}"),
+        }
     }
 
     pub(crate) fn remove_extension(&mut self, id: &str) {
@@ -1237,7 +1315,7 @@ impl BrowserWindow {
         self.engine.extensions().remove_data(id, &self.active_store());
         // Only folders we unpacked ourselves are deleted, once no profile uses them; picked folders and examples stay.
         let root = app_support_dir().join("extensions");
-        if let Some(record) = record.filter(|record| last && record.source == "store" && record.path.starts_with(&root)) {
+        if let Some(record) = record.filter(|record| last && matches!(record.source.as_str(), "store" | "file") && record.path.starts_with(&root)) {
             let _ = std::fs::remove_dir_all(&record.path);
         }
         if last {
@@ -1245,38 +1323,55 @@ impl BrowserWindow {
         }
     }
 
+    /// What a new tab opens: an extension's new tab page (`chrome_url_overrides`) in place of the built-in one.
+    pub(crate) fn new_tab_url(&self) -> String {
+        let url = self.model.lock().settings.new_tab_url();
+        if url != "nxbrowser://home" {
+            return url;
+        }
+        self.engine.extensions().new_tab_override(&self.active_store()).unwrap_or(url)
+    }
+
     pub(crate) fn active_store(&self) -> String {
         self.model.lock().active_profile().map(|profile| profile.data_store_id.clone()).unwrap_or_default()
     }
 
-    /// What clicking an extension's button at window x `at` does: its popup (a popover under the
-    /// title bar there) or `onClicked` via WebKit, or its side panel in a slim window.
-    pub(crate) fn open_extension(&mut self, id: &str, at: f32, cx: &mut Context<Self>) {
+    /// What clicking an extension's button at window point `at` does: its popup (a popover beside it in the rail,
+    /// under the title bar in a torn-off window) or `onClicked` via WebKit, or its side panel in a slim window.
+    pub(crate) fn open_extension(&mut self, id: &str, at: Point) {
         let meta = self.ext_meta.get(id).cloned().unwrap_or_default();
-        match self.panel_url(id).filter(|_| !meta.popup) {
-            Some(url) => self.open_extension_panel(id, &url, cx),
-            None => {
-                let (store, tab) = (self.active_store(), self.active_tab_id());
-                let anchor = [f64::from(at) - 13., 0., 26., f64::from(self.titlebar_h())];
-                if !self.engine.extensions().perform_action(id, &store, tab.as_deref(), anchor) {
-                    self.status = format!("Open a website to use {}", meta.name).into();
-                    cx.notify();
+        let panel = self.panel_url(id).filter(|_| !meta.popup);
+        // A side panel opens straight away only for an extension that can't hear the click; otherwise `action.onClicked`
+        // fires and the polyfill opens the panel if the extension wants that (`openPanelOnActionClick`).
+        if let Some(url) = panel.as_ref().filter(|_| !meta.action) {
+            return self.open_extension_panel(id, url);
+        }
+        let (store, tab) = (self.active_store(), self.active_tab_id());
+        let (x, y) = (f64::from(at.x), f64::from(at.y));
+        let anchor = if self.model.detached.is_some() { [x - 13., 0., 26., f64::from(self.titlebar_h())] } else { [x - 13., y - 13., 26., 26.] };
+        if !self.engine.extensions().perform_action(id, &store, tab.as_deref(), anchor) {
+            // No page to click on (a built-in page, or the panel itself): a panel needs none, so it opens or comes forward.
+            match panel.or_else(|| self.open_panel(id).map(|(_, url)| url)) {
+                Some(url) => self.open_extension_panel(id, &url),
+                None => {
+                    self.status = format!("Open a website to use {}", meta.name);
+                    self.notify();
                 }
             }
         }
     }
 
-    pub(crate) fn open_extension_options(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn open_extension_options(&mut self, id: &str) {
         match self.engine.extensions().options_url(id, &self.active_store()) {
-            Some(url) => self.open_extension_window(&url, cx),
+            Some(url) => self.open_extension_window(&url),
             None => self.status = "This extension has no options page".into(),
         }
     }
 
     /// Options pages open as a regular floating window.
-    fn open_extension_window(&mut self, url: &str, cx: &mut Context<Self>) {
+    fn open_extension_window(&mut self, url: &str) {
         if let Ok(id) = self.with_model(|model| model.create_tab(url)) {
-            self.focus_window(&id, cx);
+            self.focus_window(&id);
         }
     }
 
@@ -1286,7 +1381,7 @@ impl BrowserWindow {
     }
 
     /// A floating window centred over the stage, out of the tiling, for a quick look at a link.
-    fn open_peek(&mut self, url: &str, cx: &mut Context<Self>) {
+    fn open_peek(&mut self, url: &str) {
         let Ok(tab_id) = self.with_model(|model| model.create_tab(url)) else {
             return;
         };
@@ -1297,19 +1392,16 @@ impl BrowserWindow {
             let (w, h) = (sw * 0.8, sh * 0.85);
             entry.frame = Some(Frame { x: (sw - w) / 2.0, y: (sh - h) / 2.0, w, h });
         }
-        self.focus_window(&tab_id, cx);
+        self.focus_window(&tab_id);
     }
 
     /// A side panel: a narrow window docked right, titled with just the extension. One per space.
-    fn open_extension_panel(&mut self, id: &str, url: &str, cx: &mut Context<Self>) {
-        let open = self
-            .model
-            .lock()
-            .session_tabs()
-            .into_iter()
-            .find(|tab| self.chrome.get(&tab.id).is_some_and(|chrome| chrome.panel.as_deref() == Some(id)))
-            .map(|tab| tab.id.clone());
-        let Some(tab_id) = open.or_else(|| self.with_model(|model| model.create_tab(url)).ok()) else {
+    fn open_extension_panel(&mut self, id: &str, url: &str) {
+        self.engine.extensions().panel_shown(url);
+        let open = self.open_panel(id);
+        // One panel per extension, so another of its pages (Claude's is per tab: `?tabId=`) loads in the open one.
+        let other_page = open.as_ref().is_some_and(|(_, shown)| shown != url);
+        let Some(tab_id) = open.map(|(tab_id, _)| tab_id).or_else(|| self.with_model(|model| model.create_tab(url)).ok()) else {
             return;
         };
         let entry = self.chrome.entry(tab_id.clone()).or_default();
@@ -1319,7 +1411,16 @@ impl BrowserWindow {
                 entry.frame = Some(panel_frame(f64::from(bounds.size.width) as f32, f64::from(bounds.size.height) as f32));
             }
         }
-        self.focus_window(&tab_id, cx);
+        self.focus_window(&tab_id);
+        if other_page {
+            self.with_model(|model| { let _ = model.navigate_active(url); });
+        }
+    }
+
+    /// The extension's docked panel in this space, as its tab id and page.
+    fn open_panel(&self, id: &str) -> Option<(String, String)> {
+        let model = self.model.lock();
+        model.session_tabs().into_iter().find(|tab| self.chrome.get(&tab.id).is_some_and(|chrome| chrome.panel.as_deref() == Some(id))).map(|tab| (tab.id.clone(), tab.url.clone()))
     }
 
     pub(crate) fn apply_settings(&mut self) {
@@ -1336,7 +1437,7 @@ impl BrowserWindow {
             page_font: if settings.ui_font_pages { settings.ui_font.clone() } else { String::new() },
         });
         self.engine.set_shortcuts(if self.recording.is_some() { Vec::new() } else { crate::shortcuts::keymap(&settings) });
-        self.reduce_motion = settings.reduce_motion;
+        self.reduce_motion = settings.reduce_motion || browser_engine_macos::system_reduce_motion();
         // set_settings reset every page to the default zoom.
         let tabs = self.model.lock().tabs.iter().map(|tab| (tab.id.clone(), tab.url.clone())).collect::<Vec<_>>();
         for (id, url) in tabs.iter().filter(|(_, url)| is_web(url)) {
@@ -1370,7 +1471,7 @@ impl BrowserWindow {
             }
         });
         self.engine.set_zoom(&tab.id, next);
-        self.status = format!("Zoom {:.0}%", next * 100.0).into();
+        self.status = format!("Zoom {:.0}%", next * 100.0);
     }
 
     fn anim(&self, duration: Duration) -> Duration {
@@ -1378,7 +1479,36 @@ impl BrowserWindow {
     }
 
     /// Closes tabs; a whole window shrinks away first, then its tabs close.
-    pub(crate) fn close_tabs(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+    /// Closes tabs whose pages agree now; one with a "Leave page?" handler asks first and closes via `CloseTab`.
+    /// Shows a tab ⇧⌘T brought back, with the Back history it had.
+    pub(crate) fn reopened(&mut self, id: &str) {
+        let url = self.model.lock().tabs.iter().find(|tab| tab.id == id).map(|tab| tab.url.clone());
+        if let Some(url) = url {
+            self.engine.restore_closed(&url, id);
+        }
+        self.focus_window(id);
+    }
+
+    /// A terminal running a program (not just its shell) asks first.
+    pub(crate) fn close_tabs(&mut self, ids: Vec<String>) {
+        let running = ids.iter().find_map(|id| terminal::get(id).and_then(|view| view.try_borrow().ok()?.running()));
+        match running {
+            Some(program) => self.ask_confirm(
+                format!("Stop “{program}”?"),
+                "Closing the terminal ends what's running in it.",
+                "Close",
+                move |this| this.close_pages(ids.clone()),
+            ),
+            None => self.close_pages(ids),
+        }
+    }
+
+    fn close_pages(&mut self, ids: Vec<String>) {
+        let ids = ids.into_iter().filter(|id| self.engine.try_close(id)).collect();
+        self.close_tabs_now(ids);
+    }
+
+    fn close_tabs_now(&mut self, ids: Vec<String>) {
         let Some(first) = ids.first() else {
             return;
         };
@@ -1396,7 +1526,7 @@ impl BrowserWindow {
         });
         if self.model.detached.is_some() && current.iter().all(|id| ids.contains(id)) {
             self.close_window = true;
-            cx.notify();
+            self.notify();
             return;
         }
         // A closed page can't wait on its dialogs; answer them so WebKit lets go of their handlers.
@@ -1415,14 +1545,14 @@ impl BrowserWindow {
                 let _ = model.close_tab(id);
             }
         });
-        self.refresh_url(cx);
+        self.refresh_url();
         if let Some(survivor) = survivor {
-            self.focus_window(&survivor, cx);
+            self.focus_window(&survivor);
         }
         if !self.dialogs.is_empty() && self.dialogs.first().map(|dialog| dialog.request) != front {
-            self.raise_dialog(cx);
+            self.raise_dialog();
         }
-        cx.notify();
+        self.notify();
     }
 
     /// Scale and opacity for a window opening; (1, 1) when at rest.
@@ -1434,8 +1564,9 @@ impl BrowserWindow {
         (WINDOW_FROM_SCALE + (1.0 - WINDOW_FROM_SCALE) * p, p)
     }
 
+    /// The title bar of a torn-off window; the main window has none, its rail taking its place.
     pub(crate) fn titlebar_h(&self) -> f32 {
-        TITLEBAR_H
+        if self.model.detached.is_some() { TITLEBAR_H } else { 0.0 }
     }
 
     fn title_h(&self) -> f64 {
@@ -1447,31 +1578,34 @@ impl BrowserWindow {
         self.title_h() as f32 - 6.0
     }
 
-    fn apply_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let (theme, accent) = {
+    fn apply_theme(&mut self) {
+        let (theme, accent, wallpaper) = {
             let model = self.model.lock();
-            (model.settings.theme.clone(), model.settings.accent.clone())
+            (model.settings.theme.clone(), model.settings.accent.clone(), model.settings.wallpaper.clone())
         };
+        self.engine.set_backdrop(&wallpaper);
         let dark = match theme.as_str() {
             "light" => false,
             "dark" => true,
-            _ => matches!(window.appearance(), gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark),
+            _ => self.shell.is_dark(),
         };
         let key = format!("{theme}{dark}{accent}");
-        if key != self.applied_theme || (cx.theme().variant == ThemeVariant::Dark) != dark {
+        if key != self.applied_theme {
             // Pages read prefers-color-scheme from the app appearance; None follows the system.
             self.engine.set_appearance(match theme.as_str() {
                 "light" => Some(false),
                 "dark" => Some(true),
                 _ => None,
             });
-            let mut next = if dark { Theme::default() } else { light_theme() };
+            let mut next = if dark { DARK } else { LIGHT };
             if !accent.is_empty() {
-                next.accent_color = parse_hex(&accent);
+                next.accent = parse_hex(&accent);
             }
-            cx.set_global(GlobalTheme(Arc::new(next)));
+            THEME.set(next);
             self.applied_theme = key;
         }
+        let paint = paint();
+        terminal::set_colors([paint.fg, paint.bg, paint.accent]);
     }
 
     pub(crate) fn sync_permissions(&mut self) {
@@ -1480,69 +1614,76 @@ impl BrowserWindow {
         }
     }
 
-    pub(crate) fn refresh_url(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_url(&mut self) {
         if self.address_focused {
             return;
         }
         if let Some(url) = Some(self.model.lock()).and_then(|model| model.active_tab().map(|tab| tab.url.clone())) {
             let url = if is_blank(&url) { String::new() } else { url };
-            self.address.update(cx, |input, cx| input.set_content_silent(url, cx));
+            self.set_typed(crate::native::ADDRESS_QUERY, url);
         }
     }
 
     /// Chrome-style: history and bookmark matches first, then the search engine's completions once they arrive.
-    fn update_suggestions(&mut self, typed: String, cx: &mut Context<Self>) {
+    pub(crate) fn update_suggestions(&mut self, typed: String) {
         let (history, template) = {
             let model = self.model.lock();
             (model.suggest(&typed, 4).unwrap_or_default(), model.settings.suggest_template())
         };
-        self.suggestions = history.into_iter().map(|(url, title)| (url, title, false)).collect();
+        // The last fetch's searches that still fit stay until this one answers: cleared on every key, the list
+        // blinked away and back while typing.
+        let query = typed.trim().to_lowercase();
+        let kept = std::mem::take(&mut self.suggestions)
+            .into_iter()
+            .filter(|(text, _, search)| *search && !query.is_empty() && text.to_lowercase().starts_with(&query));
+        self.suggestions = history.into_iter().map(|(url, title)| (url, title, false)).chain(kept).collect();
         self.suggestion = None;
-        self.suggest_task = template.filter(|_| !typed.trim().is_empty()).map(|template| {
-            let fetch = fetch_suggestions(template, typed.trim());
-            cx.spawn(async move |this, cx| {
-                let found = fetch.await.unwrap_or_default();
-                let _ = this.update(cx, |view, cx| {
-                    if !view.address_focused {
+        self.suggest_seq += 1;
+        if let Some(template) = template.filter(|_| !typed.trim().is_empty()) {
+            let (query, seq, no) = (typed.trim().to_string(), self.suggest_seq, self.shell.number());
+            std::thread::spawn(move || {
+                let found = fetch_suggestions(template, &query);
+                crate::later(no, move |view| {
+                    if !view.address_focused || view.suggest_seq != seq {
                         return;
                     }
+                    view.suggestions.retain(|(_, _, search)| !search);
                     let room = 8usize.saturating_sub(view.suggestions.len());
                     view.suggestions.extend(found.into_iter().take(room).map(|query| (query, String::new(), true)));
-                    cx.notify();
                 });
-            })
-        });
-        cx.notify();
+            });
+        }
+        self.notify();
     }
 
-    /// Arrow, Tab, Enter and Escape in the address bar; keys it doesn't use go on to the input.
-    fn address_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Arrow, Tab, Enter, Escape and losing the caret in the native address field.
+    fn address_key(&mut self, key: &str) {
         let count = self.suggestions.len();
         match key {
             "down" if count > 0 => self.suggestion = Some(self.suggestion.map_or(0, |at| (at + 1) % count)),
             "up" if count > 0 => self.suggestion = Some(self.suggestion.map_or(count - 1, |at| (at + count - 1) % count)),
-            "enter" => match self.suggestion.and_then(|at| self.suggestions.get(at)).map(|(url, _, _)| url.clone()) {
-                Some(url) => self.commit_navigation(&url, cx),
-                None => return,
-            },
+            "enter" => {
+                let picked = self.suggestion.and_then(|at| self.suggestions.get(at)).map(|(url, _, _)| url.clone());
+                let typed = self.typed(crate::native::ADDRESS_QUERY);
+                match picked.or_else(|| (!typed.trim().is_empty()).then_some(typed)) {
+                    Some(target) => self.commit_navigation(&target),
+                    None => return,
+                }
+            }
             // Tab fills the picked suggestion, or the first, into the field to edit before going.
             "tab" if count > 0 => {
                 let text = self.suggestions[self.suggestion.unwrap_or(0).min(count - 1)].0.clone();
-                self.address.update(cx, |input, cx| {
-                    input.set_content_silent(text.clone(), cx);
-                    input.set_selected_range(text.len()..text.len());
-                });
-                self.update_suggestions(text, cx);
+                self.set_typed(crate::native::ADDRESS_QUERY, text.clone());
+                self.update_suggestions(text);
             }
             "escape" if count > 0 => self.suggestions.clear(),
-            "escape" => self.end_address_edit(window, cx),
+            "escape" | "blur" => self.end_address_edit(),
             _ => return,
         }
-        cx.stop_propagation();
-        cx.notify();
+        self.notify();
     }
 
-    fn commit_navigation(&mut self, raw: &str, cx: &mut Context<Self>) {
+    pub(crate) fn commit_navigation(&mut self, raw: &str) {
         let (url, tab_id) = {
             let model = self.model.lock();
             (normalize_url(raw, model.settings.search_template(), model.settings.https_only), model.active_tab().map(|tab| tab.id.clone()))
@@ -1557,13 +1698,11 @@ impl BrowserWindow {
         }
         self.address_focused = false;
         self.address_editing = false;
-        self.address_in_page = false;
         self.suggestions.clear();
         self.suggestion = None;
-        self.suggest_task = None;
-        // Let go of the hidden input's GPUI focus, or a later click on the chrome would send keys to it.
+        self.suggest_seq += 1;
         self.blur_address = true;
-        self.address.update(cx, |input, cx| input.set_content_silent(url.clone(), cx));
+        self.set_typed(crate::native::ADDRESS_QUERY, url.clone());
         self.with_model(|model| {
             let _ = model.navigate_active(&url);
         });
@@ -1573,7 +1712,7 @@ impl BrowserWindow {
     /// Gives keys to the active tab's content: its web page, or its terminal on the next render.
     /// A chrome modal is open: pages are dimmed, take no clicks and must not take keys.
     fn modal_open(&self) -> bool {
-        self.settings_open || self.delete_prompt.is_some() || self.new_profile.is_some() || self.history_modal || self.ext_logs.is_some() || self.bookmark_edit.is_some() || self.passwords.edit.is_some() || !self.pending_links.is_empty()
+        self.settings_open || self.popover == Some(Popover::Extensions) || self.delete_prompt.is_some() || self.confirm.is_some() || self.new_profile.is_some() || self.history_modal || self.ext_logs.is_some() || self.bookmark_edit.is_some() || self.passwords.edit.is_some() || !self.pending_links.is_empty()
     }
 
     pub(crate) fn focus_active_content(&mut self) {
@@ -1581,7 +1720,7 @@ impl BrowserWindow {
         if self.modal_open() {
             return;
         }
-        // Drop GPUI focus too, or a later click on the input that had it fires no Focus and keys stay with the page.
+        // An open address edit ends with it.
         self.blur_address = true;
         let Some(tab) = self.model.lock().active_tab().cloned() else {
             return;
@@ -1594,26 +1733,167 @@ impl BrowserWindow {
     }
 
     /// A popover button: opens its popover, or closes it if open.
-    fn toggle_popover(&mut self, popover: Popover, event: &ClickEvent, cx: &mut Context<Self>) {
-        let press = match event {
-            ClickEvent::Mouse(click) => Some(click.down.position),
-            _ => None,
+    pub(crate) fn toggle_popover(&mut self, popover: Popover) {
+        // A press on its own button closed it a moment ago (popovers close on any press outside them): keep it closed.
+        let closing = self.popover == Some(popover) || self.engine.popover_just_closed(popover as u64);
+        self.popover = (!closing).then_some(popover);
+        self.notify();
+    }
+
+    /// Shows the open popover natively, or updates it from the model; closes it once `popover` is `None`.
+    fn sync_popover(&mut self) {
+        let mut pop = crate::native::Pop::default();
+        let Some(kind) = self.popover else {
+            // The save-password offer sits under the title bar's right end until answered.
+            match self.save_password_popover(&mut pop) {
+                Some(content) => {
+                    let anchor = LogicalRect { x: f64::from(self.viewport().width) - 40., y: 0., width: 28., height: f64::from(self.titlebar_h()) };
+                    self.engine.present_popover(SAVE_PASSWORD_KEY, &anchor, browser_engine_macos::Edge::Below, 320., false, &content);
+                    self.popover_actions = pop.actions;
+                }
+                None if self.engine.popover_shown() => self.engine.close_popover(),
+                None => {}
+            }
+            return;
         };
-        self.popover = toggled(self.popover, self.popover_dismissed.take(), popover, press);
-        cx.notify();
+        // It closed itself and the event saying so hasn't been handled yet: don't open it again.
+        if !self.engine.popover_shown() && self.engine.popover_just_closed(kind as u64) {
+            self.popover = None;
+            return;
+        }
+        let (content, width) = match kind {
+            Popover::History => (self.history_popover(&mut pop), crate::history::POPOVER_W),
+            Popover::Bookmarks => (self.bookmarks_popover(&mut pop), crate::history::POPOVER_W),
+            Popover::Downloads => (self.downloads_popover(&mut pop), crate::history::POPOVER_W),
+            Popover::Extensions => {
+                // A sheet, not a popover: `sync_sheet` shows it.
+                if self.engine.popover_shown() {
+                    self.engine.close_popover();
+                }
+                return;
+            }
+        };
+        let edge = match kind {
+            // Beside the rail in the main window; under the toolbar in a torn-off one.
+            Popover::Downloads => browser_engine_macos::Edge::Right,
+            _ if self.model.detached.is_none() => browser_engine_macos::Edge::Right,
+            _ => browser_engine_macos::Edge::Below,
+        };
+        // Opened from the keyboard before its button was drawn: under the title bar's right end, or by the rail.
+        let anchor = self.popover_anchors.get(&kind).map(|bounds| logical(*bounds)).unwrap_or_else(|| match kind {
+            Popover::Downloads => LogicalRect { x: 8., y: f64::from(self.viewport().height) - 40., width: 28., height: 28. },
+            _ => LogicalRect { x: f64::from(self.viewport().width) - 40., y: 0., width: 28., height: f64::from(self.titlebar_h()) },
+        });
+        self.engine.present_popover(kind as u64, &anchor, edge, width, true, &content);
+        self.popover_actions = pop.actions;
     }
 
-    /// Closes the open popover on a press outside it.
-    pub(crate) fn dismiss_popover(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        self.popover_dismissed = self.popover.take().map(|kind| (kind, event.position));
-        cx.notify();
+    /// Shows the topmost open dialog as a native sheet, or updates it; closes the sheet once none is open.
+    fn sync_sheet(&mut self) {
+        let mut pop = crate::native::Pop::sheet();
+        // Checked top down, in the order the dialogs used to stack.
+        let page = self.dialog_sheet(&mut pop).or_else(|| self.permission_sheet(&mut pop)).or_else(|| self.confirm_sheet(&mut pop));
+        let open = if let Some((key, content)) = page {
+            Some((key, 400., content))
+        } else if let Some(edit) = self.passwords.edit.clone() {
+            Some((format!("login:{edit:?}"), 420., self.login_sheet(&mut pop)))
+        } else if let Some((id, _)) = self.bookmark_edit.clone() {
+            Some((format!("bookmark:{id:?}"), 400., self.bookmark_sheet(&mut pop)))
+        } else if let Some(id) = self.ext_logs.clone() {
+            Some((format!("logs:{id}"), 640., self.logs_sheet(&id, &mut pop)))
+        } else if self.popover == Some(Popover::Extensions) {
+            Some(("extensions".into(), 460., self.extensions_sheet(&mut pop)))
+        } else if self.history_modal {
+            Some(("history".into(), 560., self.history_sheet(&mut pop)))
+        } else if !self.pending_links.is_empty() {
+            Some(("links".into(), 380., self.link_sheet(&mut pop)))
+        } else if let Some(id) = self.delete_prompt.clone() {
+            Some((format!("delete:{id}"), 380., self.delete_sheet(&id, &mut pop)))
+        } else if self.new_profile.is_some() {
+            Some(("profile".into(), 440., self.profile_sheet(&mut pop)))
+        } else {
+            None
+        };
+        match open {
+            Some((key, width, content)) => {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                key.hash(&mut hasher);
+                self.engine.present_sheet(hasher.finish(), width, &content);
+                self.sheet_actions = pop.actions;
+            }
+            None => self.engine.close_sheet(),
+        }
     }
 
-    pub(crate) fn open_history_url(&mut self, url: &str, cx: &mut Context<Self>) {
+    /// Asks "`title`" with `detail` before running `run`, which the `action` button confirms.
+    pub(crate) fn ask_confirm(&mut self, title: impl Into<String>, detail: impl Into<String>, action: &'static str, run: impl Fn(&mut BrowserWindow) + 'static) {
+        self.confirm = Some(Confirm { title: title.into(), detail: detail.into(), action, danger: true, run: Rc::new(run) });
+        self.notify();
+    }
+
+    /// Like `ask_confirm` for an action that adds rather than destroys.
+    pub(crate) fn ask_approve(&mut self, title: impl Into<String>, detail: impl Into<String>, action: &'static str, run: impl Fn(&mut BrowserWindow) + 'static) {
+        self.confirm = Some(Confirm { title: title.into(), detail: detail.into(), action, danger: false, run: Rc::new(run) });
+        self.notify();
+    }
+
+    fn confirm_sheet(&self, pop: &mut crate::native::Pop) -> Option<(String, crate::native::Node)> {
+        use crate::native::{button, para, sheet, Ink, Key, Style};
+        let Confirm { title, detail, action, danger, run } = self.confirm.clone()?;
+        let cancel = pop.act(|this| {
+            this.confirm = None;
+            this.notify();
+        });
+        let ok = pop.act(move |this| {
+            this.confirm = None;
+            run(this);
+            this.notify();
+        });
+        let body = vec![para(detail, 13., Ink::Secondary)];
+        Some((format!("confirm:{title}"), sheet(title, body, vec![button("Cancel", cancel, Style::Plain, Key::Escape), button(action, ok, if danger { Style::Danger } else { Style::Primary }, Key::Return)])))
+    }
+
+    /// Shows the settings window while settings are open, or updates it; closes it once they're not.
+    fn sync_settings(&mut self) {
+        if !self.settings_open {
+            return self.engine.close_window();
+        }
+        let mut pop = crate::native::Pop::window();
+        let content = self.settings_window(&mut pop);
+        // One key: it stays the same window, updated in place, from section to section.
+        self.engine.present_window(1, "Settings", 780., &content);
+        self.window_actions = pop.actions;
+    }
+
+    /// Shows the command palette's panel while it is open, or updates it; closes it once it's not.
+    fn sync_palette(&mut self) {
+        if !self.palette_open {
+            return self.engine.close_panel();
+        }
+        let mut pop = crate::native::Pop::panel();
+        let content = self.palette_node(&mut pop);
+        self.engine.present_panel(1, 560., 72., &content);
+        self.panel_actions = pop.actions;
+    }
+
+    /// Puts `text` in native field `field`, as if typed there.
+    pub(crate) fn set_typed(&mut self, field: u32, text: String) {
+        self.engine.set_popover_field(field, &text);
+        self.popover_texts.insert(field, text);
+    }
+
+    /// What is typed in native field `field`.
+    pub(crate) fn typed(&self, field: u32) -> String {
+        self.popover_texts.get(&field).cloned().unwrap_or_default()
+    }
+
+    /// Records where `popover`'s button is drawn; goes inside the button.
+    pub(crate) fn open_history_url(&mut self, url: &str) {
         let url = url.to_string();
         self.popover = None;
         self.history_modal = false;
-        self.commit_navigation(&url, cx);
+        self.commit_navigation(&url);
     }
 
     fn back(&mut self) {
@@ -1644,7 +1924,7 @@ impl BrowserWindow {
     }
 
     /// Picks the file for a download WebKit is holding, then lets it write there.
-    fn start_download(&mut self, download: u64, url: &str, filename: &str, cx: &mut Context<Self>) {
+    fn start_download(&mut self, download: u64, url: &str, filename: &str) {
         let (dir, ask) = {
             let settings = &self.model.lock().settings;
             (settings.download_dir.clone(), settings.ask_download_path)
@@ -1655,13 +1935,11 @@ impl BrowserWindow {
             let _ = std::fs::create_dir_all(&dir);
             return self.begin_download(download, url, path);
         }
-        // gpui's save sheet, not runModal: this runs from the tick, and a modal loop here lets gpui re-enter and abort.
+        // A sheet, not runModal: this runs from the tick, and a modal loop here would let the tick re-enter.
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-        let chosen = cx.prompt_for_new_path(&dir, name.as_deref());
-        let url = url.to_string();
-        cx.spawn(async move |this, cx| {
-            let path = chosen.await.ok().and_then(Result::ok).flatten();
-            let _ = this.update(cx, |this, cx| {
+        let (no, url) = (self.shell.number(), url.to_string());
+        browser_engine_macos::save_path(no, &dir, name.as_deref(), move |path| {
+            crate::update(no, |this| {
                 match path {
                     Some(path) => {
                         // The save sheet already asked about replacing it; WebKit won't write over a file.
@@ -1670,10 +1948,9 @@ impl BrowserWindow {
                     }
                     None => this.engine.save_download(download, None),
                 }
-                cx.notify();
+                this.notify();
             });
-        })
-        .detach();
+        });
     }
 
     /// Lets WebKit write a held download to `path` and starts tracking it.
@@ -1695,74 +1972,61 @@ impl BrowserWindow {
         }
     }
 
-    pub(crate) fn export_profile(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn export_profile(&mut self) {
         let bundle = self.model.lock().export_active();
         let Ok(bundle) = bundle else {
             self.status = "Export failed".into();
             return;
         };
-        // gpui's sheets, not runModal: a modal loop inside a gpui handler lets its timers re-enter and abort.
-        let path = cx.prompt_for_new_path(&downloads_dir(), Some("profile.json"));
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = path.await else { return };
-            let _ = this.update(cx, |this, cx| {
+        let no = self.shell.number();
+        browser_engine_macos::save_path(no, &downloads_dir(), Some("profile.json"), move |path| {
+            let Some(path) = path else { return };
+            crate::update(no, |this| {
                 match std::fs::write(&path, serde_json::to_string_pretty(&bundle).unwrap_or_default()) {
-                    Ok(()) => this.status = format!("Exported {}", path.display()).into(),
-                    Err(error) => this.status = error.to_string().into(),
+                    Ok(()) => this.status = format!("Exported {}", path.display()),
+                    Err(error) => this.status = error.to_string(),
                 }
-                cx.notify();
+                this.notify();
             });
-        })
-        .detach();
+        });
     }
 
-    pub(crate) fn import_profile(&mut self, cx: &mut Context<Self>) {
-        let paths = cx.prompt_for_paths(gpui::PathPromptOptions { files: true, directories: false, multiple: false, prompt: None });
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(path) = paths.into_iter().next() else { return };
-            let _ = this.update(cx, |this, cx| {
+    pub(crate) fn import_profile(&mut self) {
+        let no = self.shell.number();
+        browser_engine_macos::choose_path(no, false, move |path| {
+            let Some(path) = path else { return };
+            crate::update(no, |this| {
                 this.import_profile_from(&path);
-                this.refresh_url(cx);
-                cx.notify();
+                this.refresh_url();
+                this.notify();
             });
-        })
-        .detach();
+        });
     }
 
     fn import_profile_from(&mut self, path: &std::path::Path) {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) => {
-                self.status = error.to_string().into();
+                self.status = error.to_string();
                 return;
             }
         };
         match serde_json::from_str(&text) {
             Ok(bundle) => {
-                self.with_model(|model| {
-                    let _ = model.import_bundle(bundle);
-                });
-                self.status = "Profile imported".into();
+                self.status = match self.with_model(|model| model.import_bundle(bundle)) {
+                    Ok(_) => "Profile imported".into(),
+                    Err(error) => format!("Couldn't import the profile: {error:#}"),
+                };
             }
-            Err(error) => self.status = error.to_string().into(),
+            Err(error) => self.status = error.to_string(),
         }
     }
 
-    fn attach(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn attach(&mut self) {
         if self.attached {
             return;
         }
-        if let Some(id) = self.model.detached.clone() {
-            // Closed by the user (not at quit): the space goes back to the main window.
-            let model = self.model.shared.clone();
-            let tab_window = self.tab_window;
-            // A closed space comes back to the main window; a closed window closes its tabs, like any window.
-            window.on_window_should_close(cx, move |_, _| {
-                forget_detached(&mut model.lock().unwrap_or_else(PoisonError::into_inner), &id, tab_window);
-                true
-            });
-        } else if self.self_test.is_none() {
+        if self.model.detached.is_none() && self.self_test.is_none() {
             let saved = {
                 let model = self.model.lock();
                 let spaces = model.settings.detached_spaces.iter().map(|id| (id.clone(), false));
@@ -1770,58 +2034,55 @@ impl BrowserWindow {
             };
             let extensions = self.engine.extensions().clone();
             let model = self.model.shared.clone();
-            let origin = window.bounds().origin;
-            cx.defer(move |cx| {
+            let (x, y) = self.shell.origin();
+            crate::defer(move || {
                 for (n, (id, tab_window)) in saved.into_iter().enumerate() {
-                    let at = origin + gpui::point(px(40. * (n + 1) as f32), px(40. * (n + 1) as f32));
-                    open_space(cx, model.clone(), extensions.clone(), id, tab_window, Vec::new(), HashMap::new(), at);
+                    let at = point(x as f32 + 40. * (n + 1) as f32, y as f32 + 40. * (n + 1) as f32);
+                    open_space(model.clone(), extensions.clone(), id, tab_window, Vec::new(), HashMap::new(), at);
                 }
             });
         }
-        let Ok(handle) = HasWindowHandle::window_handle(window) else {
-            return;
-        };
-        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-            return;
-        };
-        if self.engine.attach(handle.ns_view.as_ptr()).is_ok() {
+        if self.engine.attach(self.shell.chrome()).is_ok() {
             self.attached = true;
-            // Page clicks never reach GPUI, so popovers and the palette can't see them as outside presses.
-            // They close at once; refocusing waits for the mouse-up, as raising a window mid-press could drop the click.
-            let (wake, mut clicks) = futures::channel::mpsc::unbounded();
+            let no = self.shell.number();
+            // Page clicks close popovers and the palette at once; refocusing waits for the mouse-up, as raising a
+            // window mid-press could drop the click.
             self.engine.on_page_click(move || {
-                let _ = wake.unbounded_send(());
+                crate::later(no, |view| {
+                    view.popover = None;
+                    view.close_palette();
+                });
             });
-            // Shortcuts and finished page clicks run at once rather than on the next tick.
-            let (wake, mut wakes) = futures::channel::mpsc::unbounded::<()>();
+            // Shortcuts and finished page clicks run at once rather than on the next tick; a burst of page events
+            // queues one tick (and one frame), not one each.
+            let queued = Arc::new(AtomicBool::new(false));
             self.engine.on_wake(move || {
-                let _ = wake.unbounded_send(());
-            });
-            cx.spawn(async move |this, cx| {
-                while wakes.next().await.is_some() {
-                    // One tick handles everything queued so far.
-                    while wakes.try_recv().is_ok() {}
-                    if this.update(cx, |view, cx| view.tick(cx)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-            cx.spawn(async move |this, cx| {
-                while clicks.next().await.is_some() {
-                    let closed = this.update(cx, |view, cx| {
-                        view.popover = None;
-                        view.close_palette(cx);
-                        cx.notify();
+                if !queued.swap(true, Ordering::AcqRel) {
+                    let queued = queued.clone();
+                    crate::later(no, move |view| {
+                        queued.store(false, Ordering::Release);
+                        view.tick();
                     });
-                    if closed.is_err() {
-                        break;
-                    }
                 }
-            })
-            .detach();
+            });
             let effects = self.model.lock().take_effects();
             self.apply(effects);
+        }
+    }
+
+    /// The close button or ⌘W on the OS window: a closed space comes back to the main window; a closed torn-off
+    /// window closes its tabs, like any window.
+    pub(crate) fn should_close(&mut self) -> bool {
+        if let Some(id) = &self.model.detached {
+            forget_detached(&mut self.model.shared.lock().unwrap_or_else(PoisonError::into_inner), id, self.tab_window);
+        }
+        true
+    }
+
+    /// Draws this window again on the next turn of the main thread; several asks before then make one frame.
+    pub(crate) fn notify(&self) {
+        if !self.scheduled.replace(true) {
+            crate::later(self.shell.number(), |_| {});
         }
     }
 
@@ -1930,102 +2191,37 @@ impl BrowserWindow {
 
 
     /// Collapses the expanded address field back to its tab pill, dropping any unsubmitted edit.
-    fn end_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn end_address_edit(&mut self) {
         if !self.address_editing && !self.address_focused {
             return;
         }
-        window.blur();
         self.address_focused = false;
         self.address_editing = false;
-        self.address_in_page = false;
-        self.refresh_url(cx);
-        cx.notify();
+        self.suggestions.clear();
+        self.suggestion = None;
+        self.refresh_url();
+        self.notify();
     }
 
-    fn request_palette_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.focus_palette) {
-            return;
-        }
-        let palette = self.palette_input.clone();
-        self.engine.focus_chrome();
-        window.defer(cx, move |window, cx| window.focus(&palette.focus_handle(cx), cx));
-    }
-
-    fn request_terminal_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Gives keys to the active terminal; after the windows are placed, so a brand-new one's screen is in the window.
+    fn request_terminal_focus(&mut self) {
         if !std::mem::take(&mut self.focus_terminal) {
             return;
         }
-        let Some(tab) = self.model.lock().active_tab().filter(|tab| is_terminal(&tab.url)).cloned() else {
-            return;
-        };
-        // A brand-new terminal is created here rather than later in this render, so it can take focus now.
-        let view = terminal::terminal_for(&tab.id, &tab.url, cx);
-        self.engine.focus_chrome();
-        window.defer(cx, move |window, cx| window.focus(&view.focus_handle(cx), cx));
-    }
-
-    fn build_font_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.settings_open {
-            return;
+        let active = self.model.lock().active_tab().filter(|tab| is_terminal(&tab.url)).map(|tab| tab.id.clone());
+        if let Some(id) = active {
+            self.engine.focus_page(&id);
         }
-        let settings = self.model.lock().settings.clone();
-        match self.settings_section {
-            SettingsSection::Terminal if self.term_font_picker.is_none() => {
-                let fonts = terminal::monospace_fonts().iter().map(|name| (name.clone(), name.clone())).collect();
-                let picker = Self::font_picker("terminal-font", "Terminal font", fonts, settings.terminal_font, |s, font| s.terminal_font = font, cx);
-                self.term_font_picker = Some(cx.new(|cx| ComboboxState::new(picker, window, cx)));
-            }
-            SettingsSection::Appearance if self.ui_font_picker.is_none() => {
-                let fonts = std::iter::once((String::new(), "System".to_string()))
-                    .chain(terminal::all_fonts().iter().map(|name| (name.clone(), name.clone())))
-                    .collect();
-                let picker = Self::font_picker("ui-font", "Interface font", fonts, settings.ui_font, |s, font| s.ui_font = font, cx);
-                self.ui_font_picker = Some(cx.new(|cx| ComboboxState::new(picker, window, cx)));
-            }
-            _ => {}
-        }
-    }
-
-    /// A searchable font list of (value, label) saving the pick through `apply`; `current` stays listed even if not installed.
-    fn font_picker(
-        id: &'static str,
-        name: &'static str,
-        mut fonts: Vec<(String, String)>,
-        current: String,
-        apply: fn(&mut browser_core::Settings, String),
-        cx: &mut Context<Self>,
-    ) -> gpuikit::elements::combobox::Combobox<String> {
-        if !fonts.iter().any(|(value, _)| *value == current) {
-            // A font typed in earlier (or one CoreText doesn't flag as monospace) stays selectable.
-            fonts.insert(0, (current.clone(), current.clone()));
-        }
-        let (pick, create) = (cx.entity().downgrade(), cx.entity().downgrade());
-        combobox(id, name, fonts)
-            .selected(current)
-            .placeholder("Search fonts…")
-            .full_width(true)
-            .on_change(move |font: Option<String>, _, cx| {
-                if let Some(font) = font {
-                    let _ = pick.update(cx, |this, cx| this.set_pref(cx, |s| apply(s, font)));
-                }
-            })
-            // A name not in the list is kept as typed, so any installed family works.
-            .on_create(move |font, _, cx| {
-                let font = font.trim().to_string();
-                if !font.is_empty() {
-                    let _ = create.update(cx, |this, cx| this.set_pref(cx, |s| apply(s, font)));
-                }
-            })
     }
 
     /// Opens the find bar on the active window, unless it's a terminal, which has no page to search.
-    fn open_find(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn open_find(&mut self) {
         let active = self.model.lock().active_tab().filter(|tab| !is_terminal(&tab.url)).map(|tab| tab.id.clone());
         if let Some(id) = active {
             if self.find_tab != id {
                 self.close_find();
                 self.find_tab = id;
-                let query = self.find_input.read(cx).content().to_string();
+                let query = self.typed(crate::native::FIND_QUERY);
                 self.find_fresh(&query);
             }
             self.find_open = true;
@@ -2034,7 +2230,7 @@ impl BrowserWindow {
     }
 
     /// Closes the find bar and drops the match it left selected on the page.
-    fn close_find(&mut self) {
+    pub(crate) fn close_find(&mut self) {
         self.find_open = false;
         self.engine.eval(&self.find_tab, "find-clear", "getSelection().removeAllRanges()");
     }
@@ -2043,7 +2239,10 @@ impl BrowserWindow {
     fn find_fresh(&mut self, query: &str) {
         // Drop the old match first, else the search goes on from after it.
         self.engine.eval(&self.find_tab, "find-clear", "getSelection().removeAllRanges()");
-        self.find_count = None;
+        // The old count stays until the page reports the new one: cleared, the tally blinked out on every key.
+        if query.is_empty() {
+            self.find_count = None;
+        }
         self.find_index = 1;
         if !query.is_empty() {
             self.engine.eval(&self.find_tab, "find-count", &find_count_js(query));
@@ -2053,183 +2252,137 @@ impl BrowserWindow {
 
     /// Moves to the next (or previous, `backwards`) match.
     // shortcut: the index is counted here, so it drifts if the user selects text on the page; read WebKit's match index if that matters.
-    fn find_step(&mut self, backwards: bool, cx: &mut Context<Self>) {
+    fn find_step(&mut self, backwards: bool) {
         if let Some(count) = self.find_count.filter(|&count| count > 0) {
             self.find_index = if backwards { (self.find_index + count - 2) % count + 1 } else { self.find_index % count + 1 };
         }
-        let query = self.find_input.read(cx).content().to_string();
+        let query = self.typed(crate::native::FIND_QUERY);
         self.engine.find(&self.find_tab, &query, backwards);
-        cx.notify();
+        self.notify();
     }
 
     /// The find bar is open on the active window.
-    fn find_here(&self) -> bool {
+    pub(crate) fn find_here(&self) -> bool {
         self.find_open && self.active_tab_id().is_some_and(|id| id == self.find_tab)
     }
 
-    fn request_find_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.focus_find) {
-            return;
-        }
-        let find = self.find_input.clone();
-        self.engine.focus_chrome();
-        window.defer(cx, move |window, cx| window.focus(&find.focus_handle(cx), cx));
-    }
-
-    fn request_dialog_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.focus_dialog) {
-            return;
-        }
-        let Some(dialog) = self.dialogs.first() else {
-            return;
-        };
-        let handle = if dialog.kind == DialogKind::Prompt { self.dialog_input.focus_handle(cx) } else { self.dialog_focus.clone() };
-        self.engine.focus_chrome();
-        window.defer(cx, move |window, cx| window.focus(&handle, cx));
-    }
-
-    fn request_history_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.focus_history) {
-            return;
-        }
-        let query = self.history_query.clone();
-        self.engine.focus_chrome();
-        window.defer(cx, move |window, cx| window.focus(&query.focus_handle(cx), cx));
-    }
-
-    /// Follows GPUI's focus on the address input. The input's own Focus/Blur events fire only while it is drawn,
-    /// so they went stale once the field collapsed to a pill, and a stale Blur closed the next edit as it opened.
-    fn sync_address_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let focused = self.address_editing && self.address.focus_handle(cx).is_focused(window);
-        if focused == self.address_focused {
-            return;
-        }
-        self.address_focused = focused;
-        if focused {
-            self.engine.focus_chrome();
-        } else {
-            // Focus moved to another field mid-edit.
-            self.address_editing = false;
-            self.address_in_page = false;
-            self.refresh_url(cx);
-        }
-    }
-
-    fn request_address_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens the active window's address field for typing, or closes it, as asked since the last frame.
+    fn request_address_focus(&mut self) {
         if std::mem::take(&mut self.blur_address) && !self.focus_address {
-            window.blur();
-            self.end_address_edit(window, cx);
+            self.end_address_edit();
         }
-        if !self.focus_address {
+        if !std::mem::take(&mut self.focus_address) {
             return;
         }
-        self.focus_address = false;
         // A terminal's address is where its shell is, not something to type over.
         if self.model.lock().active_tab().is_some_and(|tab| is_terminal(&tab.url)) {
             return;
         }
+        let url = self.model.lock().active_tab().map(|tab| tab.url.clone()).unwrap_or_default();
+        // A new tab page has its own search box: the caret goes there, not into a second one in the tab row; but a
+        // click on the tab itself asks for the address field.
+        let strip = std::mem::take(&mut self.edit_in_strip);
+        if let Some(id) = self.active_tab_id().filter(|id| !strip && is_blank(&url) && self.engine.has_home(id)) {
+            self.chrome.entry(id.clone()).or_default().minimized = false;
+            // Once placed (a hidden page takes no caret), in `place_windows`.
+            self.home_caret = Some(id);
+            return;
+        }
         self.address_editing = true;
+        self.address_focused = true;
         self.suggestions.clear();
         self.suggestion = None;
+        self.set_typed(crate::native::ADDRESS_QUERY, if is_blank(&url) { String::new() } else { url });
         if let Some(id) = self.active_tab_id() {
             self.chrome.entry(id).or_default().minimized = false;
         }
-        let address = self.address.clone();
         self.engine.focus_chrome();
-        window.defer(cx, move |window, cx| {
-            let handle = address.focus_handle(cx);
-            window.focus(&handle, cx);
-            address.update(cx, |input, cx| {
-                let end = input.content().len();
-                input.set_selected_range(0..end);
-                cx.notify();
-            });
-        });
+        // The strips are built next in this render, with the field; the caret goes in once it is there.
+        self.address_caret = true;
     }
 }
+
+/// sRGB with alpha.
+pub(crate) type Color = [f64; 4];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Paint {
-    pub(crate) bg: gpui::Hsla,
-    pub(crate) fg: gpui::Hsla,
-    pub(crate) muted: gpui::Hsla,
-    pub(crate) surface: gpui::Hsla,
-    pub(crate) secondary: gpui::Hsla,
-    pub(crate) border: gpui::Hsla,
-    pub(crate) accent: gpui::Hsla,
-    pub(crate) accent_bg: gpui::Hsla,
-    /// The interface font size setting, in points.
-    pub(crate) font: f32,
+    pub(crate) bg: Color,
+    pub(crate) fg: Color,
+    pub(crate) muted: Color,
+    pub(crate) secondary: Color,
+    pub(crate) border: Color,
+    pub(crate) accent: Color,
 }
 
-impl Paint {
-    /// A text size designed at the 13pt default, scaled to the interface font size setting.
-    pub(crate) fn text(&self, size: f32) -> Pixels {
-        px(size * self.font / 13.)
-    }
+/// Gruvbox dark, the dark palette the app has always had.
+const DARK: Paint = Paint {
+    fg: hex(0xebdbb2),
+    bg: hex(0x282828),
+    secondary: hex(0x504945),
+    border: hex(0x504945),
+    muted: hex(0xa89984),
+    accent: hex(0x8ec07c),
+};
+
+/// Neutral macOS-style light palette.
+const LIGHT: Paint = Paint {
+    fg: hex(0x1d1d1f),
+    bg: hex(0xffffff),
+    secondary: hex(0xe8e8ed),
+    border: hex(0xd2d2d7),
+    muted: hex(0x6e6e73),
+    accent: hex(0x007aff),
+};
+
+thread_local! {
+    /// The palette `apply_theme` picked for the theme setting, the system appearance and the accent.
+    static THEME: Cell<Paint> = const { Cell::new(DARK) };
 }
 
-/// Neutral macOS-style light palette (gpuikit only ships tinted light themes).
-fn light_theme() -> Theme {
-    let mut t = Theme::new(
-        "Light",
-        ThemeVariant::Light,
-        parse_hex("#1d1d1f"), // fg
-        parse_hex("#ffffff"), // bg
-        parse_hex("#f5f5f7"), // surface
-        parse_hex("#d2d2d7"), // border
-        parse_hex("#007aff"), // accent
-    );
-    t.fg_muted_color = Some(parse_hex("#6e6e73"));
-    t.fg_disabled_color = Some(parse_hex("#aeaeb2"));
-    t.surface_secondary_color = Some(parse_hex("#e8e8ed"));
-    t.surface_tertiary_color = Some(parse_hex("#dcdce1"));
-    t.border_secondary_color = Some(parse_hex("#c7c7cc"));
-    t.border_subtle_color = Some(parse_hex("#e5e5ea"));
-    t.info_color = Some(parse_hex("#007aff"));
-    t.success_color = Some(parse_hex("#248a3d"));
-    t.warning_color = Some(parse_hex("#c93400"));
-    t.danger_color = Some(parse_hex("#d70015"));
-    t.button_bg_color = Some(parse_hex("#f5f5f7"));
-    t.button_bg_hover_color = Some(parse_hex("#e8e8ed"));
-    t.button_bg_active_color = Some(parse_hex("#dcdce1"));
-    t.button_border_color = Some(parse_hex("#d2d2d7"));
-    t.input_border_hover_color = Some(parse_hex("#c7c7cc"));
-    t
+/// `0xRRGGBB`, opaque.
+pub(crate) const fn hex(value: u32) -> Color {
+    [((value >> 16) & 0xff) as f64 / 255., ((value >> 8) & 0xff) as f64 / 255., (value & 0xff) as f64 / 255., 1.]
 }
 
-pub(crate) fn paint(cx: &gpui::App) -> Paint {
-    let theme = cx.theme();
-    Paint {
-        bg: theme.bg(),
-        fg: theme.fg(),
-        muted: theme.fg_muted(),
-        surface: theme.surface(),
-        secondary: theme.surface_secondary(),
-        border: theme.border(),
-        accent: theme.accent(),
-        accent_bg: theme.accent_bg(),
-        font: crate::terminal::prefs(cx).ui_font_size as f32,
-    }
+/// `#rrggbb` as a colour; malformed digits read as 0.
+pub(crate) fn parse_hex(text: &str) -> Color {
+    let digits = text.trim_start_matches('#');
+    let channel = |at: usize| digits.get(at..at + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok()).map_or(0., |v| f64::from(v) / 255.);
+    [channel(0), channel(2), channel(4), 1.]
 }
 
-impl Focusable for BrowserWindow {
-    fn focus_handle(&self, cx: &gpui::App) -> FocusHandle {
-        self.address.focus_handle(cx)
-    }
+/// A colour from hue, saturation and lightness, each 0..=1.
+fn hsl(hue: f64, saturation: f64, lightness: f64) -> Color {
+    let chroma = (1. - (2. * lightness - 1.).abs()) * saturation;
+    let channel = |n: f64| {
+        let k = (n + hue * 12.) % 12.;
+        lightness - chroma / 2. * (k - 3.).min(9. - k).clamp(-1., 1.)
+    };
+    [channel(0.), channel(8.), channel(4.), 1.]
 }
 
-impl Render for BrowserWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.attach(window, cx);
+pub(crate) fn paint() -> Paint {
+    THEME.get()
+}
+
+impl BrowserWindow {
+    /// Lays the window out and syncs every native view with the model: on a change, an animation frame, a resize.
+    pub(crate) fn frame(&mut self) {
+        self.scheduled.set(false);
+        self.attach();
+        self.run_native_input();
+        if self.self_test.is_none() {
+            self.end_lost_drags();
+        }
         self.overlay_rects.clear();
         self.space_chips.clear();
         self.rail_badges.clear();
-        // A link drag is AppKit's, not GPUI's: its gap stays until the engine says it left or dropped.
+        // A link drag's gap stays until the engine says it left or dropped.
         // Once a frame, against the slots last laid out, as AppKit reports moves far more often.
         if let Some(at) = self.link_hover {
             self.preview_link(at);
-        } else if !cx.has_active_drag() {
+        } else if self.tab_drag.is_none() {
             // A drag dropped nowhere puts its item back in its gap.
             if let Some(state) = self.reorder.take().filter(|state| state.row.is_none()) {
                 self.land(&state.id, state.at);
@@ -2237,50 +2390,20 @@ impl Render for BrowserWindow {
         }
         // Only rows drawn this frame count as drop targets.
         self.slots.clear();
-        self.apply_theme(window, cx);
-        self.sync_address_focus(window, cx);
-        self.request_address_focus(window, cx);
-        self.request_palette_focus(window, cx);
-        self.request_history_focus(window, cx);
-        self.request_find_focus(window, cx);
-        self.request_dialog_focus(window, cx);
-        self.request_terminal_focus(window, cx);
-        self.build_font_picker(window, cx);
-        let _subscriptions = &self.subscriptions;
-        let entity = cx.entity();
-        let tabs = self.model.lock().session_tabs().into_iter().cloned().collect::<Vec<_>>();
-        let profiles = self.model.lock().profiles.clone();
-        let active_profile = self.model.lock().active_profile_id.clone();
-        let sessions = {
+        self.apply_theme();
+        self.sync_popover();
+        self.sync_sheet();
+        self.sync_settings();
+        self.sync_palette();
+        self.sync_suggestions();
+        self.sync_homes();
+        self.sync_find();
+        self.sync_toast();
+        let (tabs, active_session, all_tabs) = {
             let model = self.model.lock();
-            let (spaces, windows) = (&model.settings.detached_spaces, &model.settings.detached_windows);
-            let shown = |session: &&browser_core::Session| match &self.model.detached {
-                Some(own) => session.id == *own,
-                None => !spaces.contains(&session.id) && !windows.contains(&session.id),
-            };
-            model.profile_sessions().into_iter().filter(shown).cloned().collect::<Vec<_>>()
+            (model.session_tabs().into_iter().cloned().collect::<Vec<_>>(), model.active_session_id.clone(), model.tabs.clone())
         };
-        if let Some(own) = self.model.detached.clone().filter(|_| self.close_window) {
-            // Its last tab closed: the window and its space go, tabs and all.
-            forget_detached(&mut self.model.shared.lock().unwrap_or_else(PoisonError::into_inner), &own, true);
-            window.remove_window();
-        }
-        if let Some(own) = &self.model.detached {
-            // Its space was deleted (with its profile): nothing left to show.
-            if !self.model.lock().sessions.iter().any(|session| session.id == *own) {
-                window.remove_window();
-            }
-        }
-        if !cx.has_active_drag() {
-            self.space_drag = None;
-        }
-        let active_session = self.model.lock().active_session_id.clone();
-        let all_tabs = self.model.lock().tabs.clone();
-        let colors = paint(cx);
-        if !cx.has_active_drag() {
-            self.tab_drag = None;
-            self.reorder = self.reorder.take().filter(|state| state.id == LINK_DROP);
-        }
+
         // Keep layouts of every open tab, not just this session's, so switching profile and back keeps them.
         let live_ids = all_tabs.iter().map(|tab| tab.id.as_str()).collect::<HashSet<_>>();
         self.chrome.retain(|id, _| live_ids.contains(id.as_str()));
@@ -2294,13 +2417,30 @@ impl Render for BrowserWindow {
             }
         }
         let maximized = tabs.iter().any(|tab| self.chrome.get(&tab.id).is_some_and(|chrome| chrome.maximized));
+        // Laid out before the title strips are built, so they show this frame's frames.
+        self.sync_stage();
         self.prepare_frames(&tabs);
         self.sync_groups();
+        // Before the window strips are built, so a click on a tab shows its address field in this very frame: a
+        // notify from inside render asks for no further frame, and the field waited for the next event.
+        self.request_address_focus();
+        self.sync_bars(&tabs);
+        if let Some(own) = self.model.detached.clone().filter(|_| self.close_window) {
+            // Its last tab closed: the window and its space go, tabs and all.
+            forget_detached(&mut self.model.shared.lock().unwrap_or_else(PoisonError::into_inner), &own, true);
+            return self.shell.close();
+        }
+        if let Some(own) = &self.model.detached {
+            // Its space was deleted (with its profile): nothing left to show.
+            if !self.model.lock().sessions.iter().any(|session| session.id == *own) {
+                return self.shell.close();
+            }
+        }
+        if std::mem::take(&mut self.merge_requested) {
+            return self.merge_into_main();
+        }
         self.save_layouts(&tabs);
         self.step_motion();
-        if self.animating() {
-            window.request_animation_frame();
-        }
         if self.self_test.is_none() {
             // Spaces are separate desktops: pages from the others stay hidden.
             for tab in all_tabs.iter().filter(|tab| tab.session_id != active_session) {
@@ -2308,109 +2448,76 @@ impl Render for BrowserWindow {
             }
             for tab in &tabs {
                 let entry = self.chrome.get(&tab.id);
-                let minimized = entry.is_some_and(|chrome| chrome.minimized);
                 let covered = maximized && !entry.is_some_and(|chrome| chrome.maximized);
-                if minimized || covered || !self.is_front(&tab.id) {
+                if self.shelved(&tab.id) || covered || !self.is_front(&tab.id) {
                     self.engine.place_tab(&tab.id, None);
                 }
             }
         }
-        // Read before the tree below, which locks the model again while this statement is still open.
-        let (ui_font, line_height) = {
-            let settings = &self.model.lock().settings;
-            (settings.ui_font.clone(), settings.ui_line_height as f32)
-        };
-        v_stack()
-            .relative()
-            .size_full()
-            .bg(colors.bg)
-            // Shift pressed or released without moving still shows or drops the swap at once.
-            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, window, cx| {
-                if let Some((x, y)) = this.gesture.as_ref().map(|gesture| gesture.pointer) {
-                    this.track_gesture(gpui::point(px(x), px(y)), event.modifiers.shift, window, cx);
-                }
-            }))
-            .child(div().absolute().track_focus(&self.gesture_focus))
-            .text_color(colors.fg)
-            .text_size(paint(cx).text(13.))
-            .line_height(gpui::relative(line_height))
-            .when(!ui_font.is_empty(), |root| root.font_family(ui_font))
-            // Inputs only ask for keys on a GPUI focus change; clicking one that already had GPUI focus while a page
-            // held first responder left typing going to the page. Once the click settles, give keys to whoever GPUI focused.
-            .capture_any_mouse_down(cx.listener(|_, _: &MouseDownEvent, window, cx| {
-                let view = cx.entity();
-                window.defer(cx, move |window, cx| {
-                    if window.focused(cx).is_some() {
-                        view.update(cx, |view, _| view.engine.focus_chrome());
-                    }
-                });
-            }))
-            .child(self.titlebar(&sessions, &all_tabs, &active_session, cx))
-            .child(
-                h_stack()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full()
-                    .when(self.model.detached.is_none(), |row| row.child(self.rail(&profiles, &active_profile, cx)))
-                    .child(
-                v_stack()
-                    .relative()
-                    .flex_1()
-                    .h_full()
-                    .overflow_hidden()
-                    .child(self.stage(&tabs, entity, cx)),
-            ),
-            )
-            .when(!self.tab_window, |root| root.child(self.dock(&tabs, cx)))
-            .children(self.carried_view(&tabs, cx))
-            .children(self.tab_drag_view(cx))
-            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<TabDrag>, _, cx| {
-                let id = event.drag(cx).0.id.clone();
-                this.tab_drag = Some((event.drag(cx).0.clone(), event.event.position));
-                let rows = this.tab_rows();
-                this.preview_drag(&id, event.event.position - this.tab_grab.get(), rows, false, 2.0);
-                cx.notify();
-            }))
-            .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<RailDrag>, _, cx| {
-                let id = event.drag(cx).0.id.clone();
-                let row = this.model.lock().profiles.iter().map(|profile| profile.id.clone()).collect();
-                this.preview_drag(&id, event.event.position - this.rail_grab.get(), vec![(RAIL_ROW.to_string(), row)], true, 6.0);
-                cx.notify();
-            }))
-            .when(self.address_focused && !self.suggestions.is_empty(), |root| root.child(self.suggestions_view(cx)))
-            .child(self.toast_view(cx))
-            .child(self.permission_prompt(cx))
-            .child(self.dialog_card(cx))
-            .child(self.save_password_prompt(cx))
-            .when(self.palette_open, |root| root.child(self.palette_view(cx)))
-            .when(self.settings_open, |root| root.child(self.settings_modal(cx)))
-            .when(self.new_profile.is_some(), |root| root.child(self.new_profile_modal(cx)))
-            .when_some(self.delete_prompt.clone(), |root, id| root.child(self.delete_modal(&id, cx)))
-            .when(!self.pending_links.is_empty(), |root| root.child(self.link_profile_modal(cx)))
-            .map(|root| match self.popover {
-                Some(Popover::Downloads) => root.child(self.downloads_popover(cx)),
-                Some(Popover::Extensions) => root.child(self.extensions_popover(cx)),
-                Some(Popover::History) => root.child(self.history_popover(cx)),
-                Some(Popover::Bookmarks) => root.child(self.bookmarks_popover(cx)),
-                None => root,
-            })
-            .when(self.history_modal, |root| root.child(self.history_modal(cx)))
-            .when_some(self.ext_logs.clone(), |root, id| root.child(self.ext_logs_modal(&id, cx)))
-            .when(self.bookmark_edit.is_some(), |root| root.child(self.bookmark_editor(cx)))
-            .when(self.passwords.edit.is_some(), |root| root.child(self.login_editor(cx)))
-            .when_some(self.rail_menu.clone(), |root, menu| root.child(self.rail_menu_view(menu, cx)))
-            .when_some(self.tab_menu.clone(), |root, menu| root.child(self.tab_menu_view(menu, cx)))
-            .when_some(self.term_menu.clone(), |root, menu| root.child(self.term_menu_view(menu, cx)))
-            .when_some(self.shot_menu.clone(), |root, menu| root.child(self.shot_menu_view(menu, cx)))
+        // Last, once this frame has laid everything out. A new tab page whose area changed is laid out again next frame.
+        if self.place_windows() {
+            self.notify();
+        }
+        self.start_shelving();
+        self.request_terminal_focus();
+        self.shell.set_drag_zones(self.drag_zones());
+        self.shell.animate(self.animating());
+    }
+
+    /// Where a press moves the OS window, as a title bar's would: a torn-off window's title bar; in the main window,
+    /// the rail's free space and the gap windows leave along the stage's top.
+    fn drag_zones(&self) -> Vec<LogicalRect> {
+        let (width, height) = self.shell.size();
+        if self.model.detached.is_some() {
+            return vec![LogicalRect { x: 0., y: 0., width, height: f64::from(self.titlebar_h()) }];
+        }
+        let rail = f64::from(crate::rail::RAIL_W);
+        vec![LogicalRect { x: 0., y: 0., width: rail, height }, LogicalRect { x: rail, y: 0., width: width - rail, height: f64::from(SNAP_INSET) }]
+    }
+
+    /// The content's size in points.
+    pub(crate) fn viewport(&self) -> Size {
+        let (width, height) = self.shell.size();
+        size(width as f32, height as f32)
+    }
+
+    /// The OS window's top-left on screen.
+    pub(crate) fn screen_origin(&self) -> Point {
+        let (x, y) = self.shell.origin();
+        point(x as f32, y as f32)
+    }
+
+    /// Whether `at` (window point) is past the OS window's edge and margin: a window let go there tears off.
+    pub(crate) fn torn_off(&self, at: Point) -> bool {
+        let (margin, size) = (TEAR_OFF_MARGIN, self.viewport());
+        !Bounds::new(point(-margin, -margin), crate::geom::size(size.width + margin * 2., size.height + margin * 2.)).contains(&at)
+    }
+
+    /// The OS window was dragged by a drag area; a torn-off window let go over the main window's rail merges back.
+    pub(crate) fn dragged(&mut self, moved: bool, (x, y): (f64, f64)) {
+        let (left, top) = self.shell.origin();
+        if moved && self.model.detached.is_some() && over_main_bar(point((left + x) as f32, (top + y) as f32)) {
+            self.merge_into_main();
+        }
+    }
+
+    /// Shift pressed or released without moving still shows or drops the swap at once.
+    pub(crate) fn shift(&mut self, down: bool) {
+        if let Some((x, y)) = self.gesture.as_ref().map(|gesture| gesture.pointer) {
+            self.track_gesture(point(x, y), down);
+        }
     }
 }
 
 impl BrowserWindow {
     /// Moves every animation one frame along: tweens follow their targets, finished closes run.
     fn step_motion(&mut self) {
-        self.find.set(self.find_open, self.anim(PANEL_ANIM));
         if self.status != self.toast.0 {
             self.toast = (self.status.clone(), Instant::now());
+        } else if !self.status.is_empty() && self.toast.1.elapsed() >= TOAST_LIFE {
+            // Gone from screen: the same message set again (a second failed install) shows again.
+            self.status.clear();
+            self.toast.0.clear();
         }
         let progress = self.active_tab_id().and_then(|id| self.engine.progress(&id));
         match progress {
@@ -2430,95 +2537,83 @@ impl BrowserWindow {
             None => {}
         }
         self.opened.retain(|_, at| at.elapsed() < WINDOW_ANIM);
+        self.shelving.retain(|_, shelving| shelving.since.elapsed() < SHELF_ANIM);
         self.slides.retain(|_, (_, at)| at.elapsed() < SLIDE_ANIM);
+        if self.landing().is_none() {
+            self.tab_landing = None;
+        }
         if self.landing.as_ref().is_some_and(|(_, _, at)| at.elapsed() >= LAND_ANIM) {
             self.landing = None;
         }
     }
 
-    fn toast_view(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let age = self.toast.1.elapsed();
-        if age >= TOAST_LIFE || self.toast.0.is_empty() || self.self_test.is_some() {
-            return div();
-        }
-        let paint = paint(cx);
-        let fade = TOAST_LIFE - TOAST_IN;
-        let p = if self.reduce_motion {
-            1.0
-        } else if age < TOAST_IN {
-            ease(age.as_secs_f32() / TOAST_IN.as_secs_f32())
-        } else if age > fade {
-            1.0 - ease((age - fade).as_secs_f32() / TOAST_IN.as_secs_f32())
+    /// Shows the status message in a glass toast at the bottom, until it has been up for `TOAST_LIFE`.
+    fn sync_toast(&mut self) {
+        let animate = !self.reduce_motion;
+        if self.toast.0.is_empty() || self.self_test.is_some() || self.toast.1.elapsed() >= TOAST_LIFE - TOAST_IN {
+            self.engine.hide_toast(animate);
         } else {
-            1.0
-        };
-        // The pill stays opaque: pages are cut out beneath it, so only its contents fade.
-        div().absolute().bottom(px(18. - (1. - p) * 14.)).left_0().right_0().flex().justify_center().child(
-            div()
-                .relative()
-                .max_w(px(420.))
-                .px(px(14.))
-                .py(px(7.))
-                .rounded(px(10.))
-                .bg(paint.surface)
-                .border_1()
-                .border_color(paint.border)
-                .shadow_md()
-                .text_size(paint.text(12.))
-                .occlude()
-                .child(measure_overlay(10., cx))
-                .child(div().opacity(p).truncate().child(self.toast.0.clone())),
-        )
+            self.engine.show_toast(&self.toast.0, animate);
+        }
     }
 
-    fn suggestions_view(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let Some(bounds) = self.address_bounds else {
-            return div();
+    /// Hangs the address suggestions below the address field while it is focused, or updates them.
+    fn sync_suggestions(&mut self) {
+        use crate::native::{Ink, Node, Weight};
+        let address = self.engine.field_frame(crate::native::ADDRESS_QUERY).filter(|_| self.address_focused);
+        let anchor = match address {
+            Some(frame) => Some((frame.x - 8., frame.y + frame.height + 3., frame.width + 16.)),
+            // Or a new tab page's search field, while it is being typed in.
+            None => self.engine.field_frame(crate::native::HOME_QUERY).map(|frame| (frame.x - 32., frame.y + frame.height + 8., frame.width + 40.)),
         };
-        let paint = paint(cx);
-        let mut list = v_stack()
-            .id("address-suggestions")
-            .absolute()
-            .left(bounds.origin.x)
-            .top(bounds.origin.y + bounds.size.height + px(4.))
-            .w(bounds.size.width.max(px(320.)))
-            .p(px(4.))
-            .rounded(px(10.))
-            .bg(paint.surface)
-            .border_1()
-            .border_color(paint.border)
-            .shadow_md()
-            .occlude()
-            .child(measure_overlay(10., cx));
+        let Some((x, bottom, width)) = anchor.filter(|_| !self.suggestions.is_empty()) else {
+            return self.engine.close_list();
+        };
+        let mut pop = crate::native::Pop::list();
+        let mut rows = Vec::new();
         for (index, (url, title, search)) in self.suggestions.iter().enumerate() {
             let target = url.clone();
-            let picked = self.suggestion == Some(index);
-            list = list.child(
-                h_stack()
-                    .id(SharedString::from(format!("suggestion-{index}")))
-                    .gap(px(8.))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .text_size(paint.text(12.))
-                    .when(picked, |row| row.bg(paint.accent_bg))
-                    .hover(|row| row.bg(paint.secondary))
-                    .when(*search, |row| row.child(Icons::magnifying_glass().size(px(12.)).text_color(paint.muted)))
-                    .child(div().flex_none().max_w(px(220.)).truncate().child(if *search || title.is_empty() { display_url(url) } else { title.clone() }))
-                    .when(!*search, |row| row.child(div().flex_1().min_w_0().truncate().text_color(paint.muted).child(display_url(url))))
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.commit_navigation(&target, cx);
-                    })),
-            );
+            let mut children = Vec::new();
+            if *search {
+                children.push(Node::Glyph { name: "magnifyingglass", size: 11., ink: Ink::Secondary });
+            }
+            children.push(crate::native::title(if *search || title.is_empty() { display_url(url) } else { title.clone() }, 12., Weight::Regular, Ink::Primary));
+            if !*search {
+                children.push(crate::native::title(display_url(url), 12., Weight::Regular, Ink::Secondary));
+            }
+            children.push(Node::Spacer);
+            let go = pop.act(move |this| this.commit_navigation(&target));
+            let row = Node::Item { height: 26., click: Some(go), drag: None, children };
+            rows.push(if self.suggestion == Some(index) { Node::Card { tint: Ink::Accent, child: Box::new(row) } } else { row });
         }
-        // Absolute so the list's offsets count from the window origin, not from where this sits in the root column.
-        div().absolute().top_0().left_0().child(list)
+        let content = Node::Column { gap: 0., pad: (4., 4.), children: rows };
+        self.engine.show_list(1, (x, bottom + 4.), width.max(320.), &content);
+        self.list_actions = pop.actions;
+    }
+
+    /// Builds every piece of native chrome for this frame, and drops what is no longer shown.
+    fn sync_bars(&mut self, tabs: &[browser_core::Tab]) {
+        let mut pop = crate::native::Pop::bar();
+        let mut bars = Vec::new();
+        self.drag_items.clear();
+        self.reorder_lists.clear();
+        self.list_arrangements.clear();
+        self.sync_rail(&mut pop, &mut bars);
+        if self.model.detached.is_some() {
+            // A torn-off window keeps its title bar and the lights in a row along it.
+            self.engine.place_traffic_lights((12., 8.), false);
+        }
+        self.sync_toolbar(&mut pop, &mut bars);
+        self.sync_spaces(&mut pop, &mut bars, tabs);
+        self.sync_shelf(&mut pop, &mut bars, tabs);
+        self.sync_frames(&mut pop, tabs);
+        self.sync_drag_views(&mut bars, tabs);
+        self.engine.keep_bars(&bars);
+        self.bar_actions = pop.actions;
     }
 
     /// What each profile's pages are doing across this window's tabs, for the rail.
-    fn profile_activity(&self) -> HashMap<String, Activity> {
+    pub(crate) fn profile_activity(&self) -> HashMap<String, Activity> {
         let model = self.model.lock();
         let mut out = HashMap::<String, Activity>::new();
         for tab in &model.tabs {
@@ -2533,113 +2628,6 @@ impl BrowserWindow {
             entry.sound |= sound;
         }
         out
-    }
-
-    fn rail(
-        &self,
-        profiles: &[browser_core::Profile],
-        active_profile: &str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let paint = paint(cx);
-        // Sized to match the 30px profile badges.
-        let rail_button = |id: &'static str, icon| icon_button(id, icon).box_size(rems(1.875)).icon_size(rems(1.));
-        let mut profile_list = v_stack().w_full().items_center().gap(px(8.)).py(px(4.));
-        let ids = profiles.iter().map(|profile| profile.id.clone()).collect::<Vec<_>>();
-        let activity = self.profile_activity();
-        for profile in shown_row(self.reorder.as_ref(), RAIL_ROW, &ids).iter().filter_map(|id| profiles.iter().find(|profile| profile.id == *id)) {
-            let index = profiles.iter().position(|other| other.id == profile.id).unwrap_or(0);
-            let id = profile.id.clone();
-            let active = profile.id == active_profile;
-            let dragged = RailDrag(profile.clone());
-            let (grab, offset) = (self.rail_grab.clone(), self.slide_offset(&id));
-            let tint = profile_tint(profile, paint);
-            let badge = profile_badge(profile, active, 30., paint)
-                .left(offset.x)
-                .top(offset.y)
-                .group(SharedString::from(format!("rail-{id}")))
-                // The pill at the rail's edge marks the open profile, and peeks out on hover for the rest.
-                .child(
-                    div()
-                        .absolute()
-                        .left(px(-7.))
-                        .top(px(if active { 7. } else { 12. }))
-                        .w(px(3.))
-                        .h(px(if active { 16. } else { 6. }))
-                        .rounded_r(px(3.))
-                        .bg(tint)
-                        .when(!active, |pill| pill.opacity(0.).group_hover(format!("rail-{id}"), |style| style.opacity(0.6))),
-                )
-                .when(!active, |badge| badge.hover(|style| style.bg(tint.opacity(0.24))))
-                .when_some(activity.get(&profile.id).filter(|state| state.any()), |badge, state| badge.child(activity_chip(*state, paint)))
-                .when(self.picked(&id, cx), |badge| badge.opacity(0.))
-                .child(self.measure_slot(&id, cx))
-                .child({
-                    let (watch, id) = (cx.entity(), id.clone());
-                    canvas(move |bounds, _, cx| watch.update(cx, |view, _| view.rail_badges.push((id, bounds))), |_, _, _, _| {}).absolute().size_full()
-                })
-                .id(SharedString::from(format!("rail-{id}")))
-                .cursor_pointer()
-                .on_click(cx.listener({
-                    let id = id.clone();
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.with_model(|model| { let _ = model.switch_profile(&id); });
-                        this.refresh_url(cx);
-                    }
-                }))
-                .on_drag(dragged, move |drag, at, _, cx| {
-                    grab.set(at);
-                    cx.new(|_| RailDragPreview(drag.0.clone(), paint))
-                })
-                .on_drop(cx.listener(|this, drag: &RailDrag, window, cx| this.drop_profile(&drag.0.id, window.mouse_position(), cx)));
-            let badge = badge.on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.close_menus();
-                    this.rail_menu = Some((id.clone(), index, event.position));
-                    cx.notify();
-                }),
-            );
-            profile_list = profile_list.child(badge);
-        }
-        v_stack()
-            .w(px(44.))
-            .h_full()
-            .py(px(8.))
-            .items_center()
-            .gap(px(8.))
-            .bg(paint.surface)
-            .border_r_1()
-            .border_color(paint.border)
-            .on_drop(cx.listener(|this, drag: &RailDrag, window, cx| this.drop_profile(&drag.0.id, window.mouse_position(), cx)))
-            .child(
-                div().flex_1().w_full().overflow_hidden().child(
-                    scroll_area("rail-profiles").vertical().full_height(true).child(profile_list),
-                ),
-            )
-            .child(div().w(px(24.)).h(px(1.)).flex_none().bg(paint.border))
-            .child(
-                v_stack()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(rail_button("new-profile-rail", Icons::plus()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.open_new_profile(cx);
-                    })))
-                    .child(
-                        div()
-                            .relative()
-                            .child(rail_button("downloads-list", Icons::download()).selected(self.popover == Some(Popover::Downloads)).on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                                this.toggle_popover(Popover::Downloads, event, cx);
-                            })))
-                            // web_downloads holds exactly the downloads still being written.
-                            .when(!self.web_downloads.is_empty(), |button| {
-                                button.child(div().absolute().top(px(4.)).right(px(4.)).size(px(6.)).rounded_full().bg(paint.accent))
-                            }),
-                    )
-                    .child(rail_button("open-settings", Icons::gear()).selected(self.settings_open).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.toggle_settings(cx);
-                    }))),
-            )
     }
 
     fn prepare_frames(&mut self, tabs: &[browser_core::Tab]) {
@@ -2697,6 +2685,9 @@ impl BrowserWindow {
                     }
                     if entry.frame.is_some_and(|frame| mostly_off(frame, sw, sh)) {
                         entry.frame = None;
+                    }
+                    if entry.snap.is_none() {
+                        entry.frame = entry.frame.map(|frame| fit_on_stage(frame, sw, sh));
                     }
                 }
             }
@@ -2766,18 +2757,18 @@ impl BrowserWindow {
     }
 
     /// Whether the open space lets windows float instead of tiling them.
-    fn free_space(&self) -> bool {
+    pub(crate) fn free_space(&self) -> bool {
         let model = self.model.lock();
         model.sessions.iter().any(|session| session.id == model.active_session_id && session.free)
     }
 
     /// Switches space `id` between tiling and free windows.
-    fn toggle_free(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_free(&mut self, id: &str) {
         let free = !self.model.lock().sessions.iter().any(|session| session.id == id && session.free);
         self.with_model(|model| { let _ = model.set_session_free(id, free); });
         // Into tiling, every window joins from where it is, as with Tile windows.
         self.retile = !free;
-        cx.notify();
+        self.notify();
     }
 
     /// Brings this space's tile tree in line with its tiled windows, then lays their frames out from it:
@@ -2884,8 +2875,9 @@ impl BrowserWindow {
 
     /// Writes changed window layouts to the tab rows so they survive restarts.
     fn save_layouts(&mut self, tabs: &[browser_core::Tab]) {
-        // Mid-motion layouts change every frame; save once things settle instead of writing SQLite per frame.
-        if self.gesture.is_some() || self.self_test.is_some() || self.animating() {
+        // Mid-motion layouts change every frame (a window resize retiles every frame too); save once things settle
+        // instead of writing SQLite per frame.
+        if self.gesture.is_some() || self.self_test.is_some() || self.animating() || self.stage_moved.elapsed() < STAGE_SETTLE {
             return;
         }
         let Some((sw, sh)) = self.layout_stage else {
@@ -2909,86 +2901,28 @@ impl BrowserWindow {
         }
     }
 
-    fn note_stage(&mut self, bounds: gpui::Bounds<Pixels>, cx: &mut Context<Self>) -> bool {
+    /// Takes `bounds` as the stage's; true if its size changed.
+    fn note_stage(&mut self, bounds: Bounds) -> bool {
         let changed = self.stage_bounds.map(|old| (f64::from(old.size.width) - f64::from(bounds.size.width)).abs() > 1.0 || (f64::from(old.size.height) - f64::from(bounds.size.height)).abs() > 1.0).unwrap_or(true);
         self.stage_bounds = Some(bounds);
         if changed {
-            cx.notify();
+            self.stage_moved = Instant::now();
         }
-        self.gesture.is_some()
+        changed
     }
 
-    /// A space chip released outside the window opens that space in a window of its own.
-    fn listen_space_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(space) = self.space_drag.clone() else {
-            return;
-        };
-        let entity = cx.entity();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
-                return;
-            }
-            let inside = gpui::Bounds::new(gpui::Point::default(), window.viewport_size()).contains(&event.position);
-            let at = window.bounds().origin + event.position;
-            entity.update(cx, |view, cx| {
-                view.space_drag = None;
-                match (inside, view.model.detached.is_some()) {
-                    (true, _) => {}
-                    // A torn-off space goes back only when dropped on the main window's bar.
-                    (false, true) => {
-                        if over_main_bar(at, cx) {
-                            view.merge_into_main(window, cx);
-                        }
-                    }
-                    (false, false) => view.open_space_window(&space, false, at, cx),
-                }
-            });
-        });
+    /// The stage for the window's size now: right of the rail in the main window, under the title bar in a torn-off
+    /// one. Set before anything is placed, so during a live resize everything moves in the very frame the window does.
+    fn sync_stage(&mut self) {
+        let rail = if self.model.detached.is_none() { crate::rail::RAIL_W } else { 0. };
+        let origin = point(rail, self.titlebar_h());
+        let viewport = self.viewport();
+        self.note_stage(Bounds::new(origin, size(viewport.width - origin.x, viewport.height - origin.y)));
     }
 
-    /// A tab released past the window's edge leaves the app for an OS window of its own, as a whole window does.
-    fn listen_tab_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.tab_drag.as_ref().map(|(tab, _)| tab.id.clone()) else {
-            return;
-        };
-        let entity = cx.entity();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture || event.button != MouseButton::Left || !torn_off(window, event.position) {
-                return;
-            }
-            let at = window.bounds().origin + event.position;
-            entity.update(cx, |view, cx| {
-                view.reorder = None;
-                view.detach_tabs(&[id.clone()], at, cx);
-            });
-        });
-    }
-
-    fn listen_gesture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.gesture.is_none() {
-            return;
-        }
-        let entity = cx.entity();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture {
-                return;
-            }
-            entity.update(cx, |view, cx| view.track_gesture(event.position, event.modifiers.shift, window, cx));
-        });
-        let entity = cx.entity();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
-                return;
-            }
-            // Released past the window's edge: the window leaves the app for an OS window of its own.
-            let out = torn_off(window, event.position).then(|| window.bounds().origin + event.position);
-            entity.update(cx, |view, cx| view.finish_gesture(out, window, cx));
-        });
-    }
-
-    fn track_gesture(&mut self, position: gpui::Point<Pixels>, shift: bool, window: &Window, cx: &mut Context<Self>) {
-        let out = torn_off(window, position);
-        self.apply_gesture(position, shift, cx);
+    fn track_gesture(&mut self, position: Point, shift: bool) {
+        let out = self.torn_off(position);
+        self.apply_gesture(position, shift);
         let tears = self.model.detached.is_none();
         // Out past the margin the window leaves on release, so it previews no snap or swap.
         if let Some(gesture) = self.gesture.as_mut().filter(|gesture| out && tears && gesture.kind == GestureKind::Move) {
@@ -2998,7 +2932,7 @@ impl BrowserWindow {
         }
     }
 
-    fn apply_gesture(&mut self, position: gpui::Point<Pixels>, shift: bool, cx: &mut Context<Self>) {
+    fn apply_gesture(&mut self, position: Point, shift: bool) {
         let Some(mut gesture) = self.gesture.clone() else {
             return;
         };
@@ -3074,7 +3008,7 @@ impl BrowserWindow {
                     }
                 }
                 self.gesture = Some(gesture);
-                cx.notify();
+                self.notify();
                 return;
             }
         }
@@ -3084,12 +3018,11 @@ impl BrowserWindow {
                 let x = f64::from(position.x - bounds.origin.x) as f32;
                 let y = f64::from(position.y - bounds.origin.y) as f32;
                 gesture.snap = snap_zone(x, y, sw, sh);
-                // Up on the spaces bar the window is carried to another space instead of snapped;
-                // left over the profile rail, to another profile.
-                let over_rail = x < 0.0 && self.rail_badges.len() > 1;
-                let over_bar = (y < 0.0 && self.space_chips.len() > 1) || over_rail;
+                // Left over the rail the window is carried to another space or profile instead of snapped.
+                let over_bar = x < 0.0 && (self.rail_badges.len() > 1 || self.space_chips.len() > 1);
                 self.lift.set(over_bar, self.anim(LIFT_ANIM));
-                if over_rail {
+                let space = self.space_chips.iter().find(|(_, chip)| chip.contains(&position)).map(|(id, _)| id.clone());
+                if over_bar && space.is_none() {
                     gesture.snap = None;
                     let profile = self.rail_badges.iter().find(|(_, badge)| badge.contains(&position)).map(|(id, _)| id.clone());
                     let active = self.model.lock().active_profile_id.clone();
@@ -3107,15 +3040,14 @@ impl BrowserWindow {
                                 let _ = model.move_tabs_to_session(&ids, &space);
                                 let _ = model.switch_profile(&profile);
                             });
-                            self.focus_window(&gesture.tab_id, cx);
-                            self.refresh_url(cx);
+                            self.focus_window(&gesture.tab_id);
+                            self.refresh_url();
                         }
                     }
                 } else if over_bar {
                     gesture.snap = None;
-                    let space = self.space_chips.iter().find(|(_, chip)| chip.contains(&position)).map(|(id, _)| id.clone());
                     let active = self.model.lock().active_session_id.clone();
-                    // Hovering a space opens it, taking the window along to be dragged down into it.
+                    // Hovering a space opens it, taking the window along to be dragged back into it.
                     if let Some(space) = space.filter(|space| *space != active) {
                         let group = self.group_id(&gesture.tab_id);
                         let ids = self.chrome.keys().filter(|id| self.group_of(id) == group).cloned().collect::<Vec<_>>();
@@ -3123,8 +3055,8 @@ impl BrowserWindow {
                             let _ = model.move_tabs_to_session(&ids, &space);
                             let _ = model.switch_session(&space);
                         });
-                        self.focus_window(&gesture.tab_id, cx);
-                        self.refresh_url(cx);
+                        self.focus_window(&gesture.tab_id);
+                        self.refresh_url();
                     }
                 }
                 // With Shift held, a snapped window dropped on another snapped one (away from the snap edges) trades places with it.
@@ -3183,11 +3115,10 @@ impl BrowserWindow {
             entry.frame = Some(frame);
         }
         self.gesture = Some(gesture);
-        // Native views follow in the canvas paint, in the same frame as the GPUI chrome.
-        cx.notify();
+        self.notify();
     }
 
-    fn finish_gesture(&mut self, out: Option<gpui::Point<Pixels>>, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_gesture(&mut self, out: Option<Point>) {
         let carried = self.carried();
         let Some(gesture) = self.gesture.take() else {
             return;
@@ -3206,14 +3137,13 @@ impl BrowserWindow {
             if let Some(entry) = self.chrome.get_mut(&gesture.tab_id) {
                 (entry.frame, entry.restore, entry.snap) = (Some(gesture.start), gesture.restore, None);
             }
-            self.detach_window(&gesture.tab_id, at, cx);
+            self.detach_window(&gesture.tab_id, at);
             return;
         }
         // Released still small: grow into its frame in whichever space is open now.
         if let Some((id, from)) = carried {
             self.landing = (!self.reduce_motion).then(|| (id, from, Instant::now()));
         }
-        self.update_dock(cx);
         let session = self.model.lock().active_session_id.clone();
         let group = self.group_id(&gesture.tab_id);
         let was_tiled = self.tiles.get(&session).is_some_and(|tree| tree.contains(&group));
@@ -3259,20 +3189,18 @@ impl BrowserWindow {
             }
         }
         // The press gave keys to the chrome for the drag; hand them back to the window's page or terminal.
-        if self.gesture_focus.is_focused(window) {
-            window.blur();
-        }
         self.focus_active_content();
-        cx.notify();
+        self.notify();
     }
 
-    fn place_windows(&mut self) {
+    /// Places pages for this frame; true when a new tab page's area changed size and needs laying out again.
+    fn place_windows(&mut self) -> bool {
         if self.self_test.is_some() {
-            return;
+            return false;
         }
         self.engine.set_modal(self.modal_open());
         let Some(stage) = self.stage_bounds else {
-            return;
+            return false;
         };
         let origin_x = f64::from(stage.origin.x);
         let origin_y = f64::from(stage.origin.y);
@@ -3281,25 +3209,14 @@ impl BrowserWindow {
         let ids = self.order.clone();
         // `order` spans every space; only this space's windows are on the stage.
         let current = self.model.lock().session_tabs().into_iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
-        let drawn = self.model.lock().session_tabs().into_iter().filter(|tab| is_terminal(&tab.url) || is_blank(&tab.url)).map(|tab| tab.id.clone()).collect::<Vec<_>>();
         let mut stack = Vec::new();
-        let preview = self.drop_preview();
+        let mut resized = false;
         let carried = self.carried().map(|(id, _)| id);
         for id in ids {
             let Some(entry) = self.chrome.get(&id).cloned() else {
                 continue;
             };
-            if let Some((_, frame)) = preview.as_ref().filter(|(dragged, _)| *dragged == id) {
-                // The preview hides pages behind it but has no page of its own.
-                let shell = LogicalRect {
-                    x: origin_x + f64::from(frame.x),
-                    y: origin_y + f64::from(frame.y),
-                    width: f64::from(frame.w),
-                    height: f64::from(frame.h),
-                };
-                stack.push((String::new(), shell, LogicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }));
-            }
-            if entry.minimized || !self.is_front(&id) || !current.contains(&id) || carried.as_deref() == Some(id.as_str()) {
+            if self.shelved(&id) || !self.is_front(&id) || !current.contains(&id) || carried.as_deref() == Some(id.as_str()) {
                 self.engine.place_tab(&id, None);
                 continue;
             }
@@ -3311,25 +3228,29 @@ impl BrowserWindow {
                 self.engine.place_tab(&id, None);
                 continue;
             };
-            let find = if self.find_tab == id { FIND_H * f64::from(self.find.progress()) } else { 0.0 };
             let (scale, alpha) = self.window_motion(&id);
             let frame = scaled(frame, scale);
-            if drawn.contains(&id) {
-                // Drawn by GPUI inside the shell: it hides pages behind it but needs no hole of its own.
-                self.engine.place_tab(&id, None);
-                let shell = LogicalRect { x: origin_x + f64::from(frame.x), y: origin_y + f64::from(frame.y), width: f64::from(frame.w), height: f64::from(frame.h) };
-                stack.push((String::new(), shell, LogicalRect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }));
-                continue;
-            }
             // A torn-off window's page fills it edge to edge: no title bar, no border.
             let (title_h, inset) = if self.tab_window { (0.0, 0.0) } else { (self.title_h(), PAGE_INSET) };
             let rect = LogicalRect {
                 x: origin_x + f64::from(frame.x) + inset,
-                y: origin_y + f64::from(frame.y) + title_h + find,
+                y: origin_y + f64::from(frame.y) + title_h,
                 width: (f64::from(frame.w) - inset * 2.0).max(1.0),
-                height: (f64::from(frame.h) - title_h - find - inset).max(1.0),
+                height: (f64::from(frame.h) - title_h - inset).max(1.0),
             };
-            self.engine.place_tab(&id, Some(rect.clone()));
+            if id == self.find_tab {
+                self.find_anchor = Some(rect.clone());
+            }
+            let home = self.engine.has_home(&id);
+            if home {
+                let size = (rect.width, rect.height);
+                resized |= self.page_sizes.insert(id.clone(), size) != Some(size);
+            }
+            // A web page reaches up under its title strip and scrolls beneath it, as in Safari.
+            let under = if self.page_under_strip(&id) { self.strip_cover() } else { 0. };
+            let placed = LogicalRect { y: rect.y - under, height: rect.height + under, ..rect.clone() };
+            self.engine.place_tab(&id, Some(placed));
+            self.engine.set_page_top(&id, under);
             self.engine.set_alpha(&id, f64::from(alpha));
             let shell = LogicalRect {
                 x: origin_x + f64::from(frame.x),
@@ -3337,10 +3258,21 @@ impl BrowserWindow {
                 width: f64::from(frame.w),
                 height: f64::from(frame.h),
             };
-            stack.push((id, shell, rect));
+            // The whole window shows through: its native frame sits over its page, beneath this view.
+            let hole = if self.tab_window { rect } else { shell.clone() };
+            stack.push((id, shell, hole));
         }
-        let ids = stack.iter().map(|(id, _, _)| id.clone()).filter(|id| !id.is_empty()).collect::<Vec<_>>();
-        self.engine.stack_tabs(&ids);
+        let windows = stack.iter().map(|(id, _, _)| (id.clone(), self.group_id(id))).collect::<Vec<_>>();
+        if !self.tab_window {
+            // Frames move with their pages here, in the same pass; `sync_frames` (in render) runs a step behind.
+            for ((_, shell, _), (_, group)) in stack.iter().zip(&windows) {
+                self.engine.place_window_frame(group, shell.clone());
+            }
+        }
+        self.engine.stack_tabs(&windows);
+        if let Some(id) = self.home_caret.take() {
+            self.engine.focus_home(&id);
+        }
         let stage = LogicalRect { x: origin_x, y: origin_y, width: stage_w, height: stage_h };
         let (mut holes, mut notches) = visible_pages(&stack, &stage);
         // Pages show through holes in the chrome, so cut modal cards and menus out of them.
@@ -3350,9 +3282,10 @@ impl BrowserWindow {
         self.engine.set_page_holes(&holes, &notches);
         let resizable = self.chrome.iter().filter(|(_, entry)| !entry.maximized).map(|(id, _)| id.clone()).collect::<Vec<_>>();
         self.engine.set_grab_zones(&grab_zones(&stack, &resizable));
+        resized
     }
 
-    fn begin_move(&mut self, id: &str, position: gpui::Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_move(&mut self, id: &str, position: Point) {
         if self.suppress_window_drag {
             self.suppress_window_drag = false;
             return;
@@ -3360,11 +3293,11 @@ impl BrowserWindow {
         // The title bar covers the top edge, so a press there has to resize instead of drag.
         if let Some(edges) = self.edges_under_pointer(id, position) {
             if edges.top {
-                self.begin_resize(id, edges, position, cx);
+                self.begin_resize(id, edges, position);
                 return;
             }
         }
-        self.focus_window(id, cx);
+        self.focus_window(id);
         self.landing = None;
         let Some(start) = self.visual_frame(id) else {
             return;
@@ -3388,14 +3321,11 @@ impl BrowserWindow {
             insert: None,
         });
         self.engine.focus_chrome();
-        if window.focused(cx).is_none() {
-            window.focus(&self.gesture_focus, cx);
-        }
-        cx.notify();
+        self.notify();
     }
 
-    fn begin_resize(&mut self, id: &str, edges: Edges, position: gpui::Point<Pixels>, cx: &mut Context<Self>) {
-        self.focus_window(id, cx);
+    fn begin_resize(&mut self, id: &str, edges: Edges, position: Point) {
+        self.focus_window(id);
         let Some(start) = self.visual_frame(id) else {
             return;
         };
@@ -3427,66 +3357,11 @@ impl BrowserWindow {
             pointer: (f64::from(position.x) as f32, f64::from(position.y) as f32),
         });
         self.engine.focus_chrome();
-        cx.notify();
+        self.notify();
     }
 
-    fn stage(
-        &self,
-        tabs: &[browser_core::Tab],
-        entity: Entity<Self>,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let shown = self.shown_tabs(tabs);
-        let watch = entity.clone();
-        let paint_watch = entity;
-        let mut stage = div()
-            .relative()
-            .flex_1()
-            .w_full()
-            .min_h(px(0.))
-            .overflow_hidden()
-            .child(
-                canvas(
-                    move |bounds, _, cx| watch.update(cx, |view, cx| view.note_stage(bounds, cx)),
-                    move |_bounds, listening, window, cx| {
-                        paint_watch.update(cx, |view, cx| {
-                            view.place_windows();
-                            if listening {
-                                view.listen_gesture(window, cx);
-                            }
-                            view.listen_space_drag(window, cx);
-                            view.listen_tab_drag(window, cx);
-                        });
-                    },
-                )
-                .absolute()
-                .size_full(),
-            );
-        let mut ordered = shown;
-        ordered.sort_by_key(|tab| self.order.iter().position(|id| id == &tab.id).unwrap_or(0));
-        let preview = self.drop_preview();
-        let carried = self.carried().map(|(id, _)| id);
-        // Windows occlude, so only a tab dropped on empty stage lands here.
-        stage = stage.on_drop(cx.listener(|this, drag: &TabDrag, window, cx| {
-            this.reorder = None;
-            this.detach_tab(&drag.0.id, window.mouse_position(), cx);
-        }));
-        for tab in ordered {
-            if let Some((_, frame)) = preview.as_ref().filter(|(dragged, _)| *dragged == tab.id) {
-                stage = stage.child(snap_preview(*frame, cx));
-            }
-            if carried.as_deref() == Some(tab.id.as_str()) {
-                continue;
-            }
-            let group = self.group_id(&tab.id);
-            let members = tabs.iter().filter(|other| self.group_of(&other.id) == group).collect::<Vec<_>>();
-            if let Some(window) = self.floating_window(tab, &members, cx) {
-                stage = stage.child(window);
-            }
-        }
-        stage
-    }
-
+    /// The stage under the windows: measured and laid out here, with each terminal's screen drawn where its
+    /// page would be. The windows' frames are native, beneath this view (see `frames.rs`).
     /// Where `snap` puts window `id`, fitted beside this space's other snapped windows.
     fn snap_frame(&self, snap: Snap, id: &str, sw: f32, sh: f32) -> Frame {
         let current = self.model.lock().session_tabs().into_iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
@@ -3520,7 +3395,7 @@ impl BrowserWindow {
         Some((gesture.tab_id.clone(), frame))
     }
 
-    fn edges_under_pointer(&self, id: &str, position: gpui::Point<Pixels>) -> Option<Edges> {
+    fn edges_under_pointer(&self, id: &str, position: Point) -> Option<Edges> {
         let frame = self.visual_frame(id)?;
         let stage = self.stage_bounds?;
         let x = (f64::from(position.x) - f64::from(stage.origin.x)) as f32 - frame.x;
@@ -3543,25 +3418,22 @@ impl BrowserWindow {
         Frame { x: margin, y: margin, w: (w - margin * 2.0).max(1.0), h: (h - margin * 2.0).max(1.0) }
     }
 
-    pub(crate) fn focus_window(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn focus_window(&mut self, id: &str) {
         self.order.retain(|existing| existing != id);
         self.order.push(id.to_string());
-        if let Some(entry) = self.chrome.get_mut(id) {
-            entry.minimized = false;
+        let unshelved = self.chrome.get_mut(id).is_some_and(|entry| std::mem::take(&mut entry.minimized));
+        // Back from the shelf: it grows out of its chip.
+        if unshelved && !self.reduce_motion && self.shelf_rects.contains_key(id) {
+            self.shelving.insert(id.to_string(), Shelving { into: false, since: Instant::now(), started: false });
         }
         if self.active_tab_id().as_deref() != Some(id) {
             self.with_model(|model| { let _ = model.activate_tab(id); });
-            self.refresh_url(cx);
+            self.refresh_url();
         }
         // After placing: a page un-minimized just now is hidden until placed, and AppKit won't focus a hidden view.
-        self.place_windows();
+        let _ = self.place_windows();
         self.focus_active_content();
-        cx.notify();
-    }
-
-    /// The color of the profile window `id` belongs to, for its decorations; the theme accent when it has none.
-    fn profile_accent(&self, id: &str, paint: Paint) -> gpui::Hsla {
-        self.model.lock().tab_profile(id).map_or(paint.accent, |profile| profile_tint(profile, paint))
+        self.notify();
     }
 
     /// The profile of window `id` when it was moved in from another profile than the open one.
@@ -3570,695 +3442,65 @@ impl BrowserWindow {
         model.tab_profile(id).filter(|profile| profile.id != model.active_profile_id).cloned()
     }
 
+    /// Whether tab `id`'s page reaches up under its title strip: web pages do; new tab pages, terminals and
+    /// torn-off windows (no strip) start below it.
+    pub(crate) fn page_under_strip(&self, id: &str) -> bool {
+        // A new tab page too, so its surface runs on under the strip with no seam; a terminal's screen starts below.
+        let home = || self.engine.has_home(id) && !self.model.lock().tabs.iter().any(|tab| tab.id == id && is_terminal(&tab.url));
+        !self.tab_window && (self.engine.has_page(id) || home())
+    }
+
+    /// How far down a page reaching under its title strip is covered by it.
+    pub(crate) fn strip_cover(&self) -> f64 {
+        if self.tab_window { 0. } else { self.title_h() - PAGE_INSET }
+    }
+
     fn shown_tabs<'a>(&self, tabs: &'a [browser_core::Tab]) -> Vec<&'a browser_core::Tab> {
         let maximized = tabs.iter().any(|tab| self.chrome.get(&tab.id).is_some_and(|chrome| chrome.maximized));
         tabs.iter()
             .filter(|tab| {
                 let entry = self.chrome.get(&tab.id);
-                let minimized = entry.is_some_and(|chrome| chrome.minimized);
                 let covered = maximized && !entry.is_some_and(|chrome| chrome.maximized);
-                !minimized && !covered && self.is_front(&tab.id)
+                !self.shelved(&tab.id) && !covered && self.is_front(&tab.id)
             })
             .collect()
     }
 
-    fn floating_window(&self, tab: &browser_core::Tab, members: &[&browser_core::Tab], cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let paint = paint(cx);
-        let accent = self.profile_accent(&tab.id, paint);
-        let active = tab.active;
-        let maximized = self.chrome.get(&tab.id).is_some_and(|chrome| chrome.maximized);
-        let frame = self.chrome.get(&tab.id).and_then(|chrome| chrome.frame)?;
-        // Occlude so a press on this window never also reaches the windows stacked beneath it.
-        let (scale, alpha) = self.window_motion(&tab.id);
-        let mut shell = div().absolute().overflow_hidden().occlude().opacity(alpha);
-        let frame = scaled(frame, scale);
-        // Not maximized: the shell sits inside a box GRIP_OUT larger, whose rim holds the resize grips.
-        shell = if self.tab_window {
-            shell.size_full()
-        } else if maximized {
-            shell.left(px(8.)).top(px(8.)).right(px(8.)).bottom(px(8.))
-        } else {
-            shell.left(px(GRIP_OUT)).top(px(GRIP_OUT)).right(px(GRIP_OUT)).bottom(px(GRIP_OUT))
-        };
-        let target = tab.id.clone();
-        let hover_id = tab.id.clone();
-        let hover_focus = !active && self.model.lock().settings.focus_on_hover;
-        let body = div().relative().size_full().child(
-            v_stack()
-                .id(SharedString::from(format!("window-{}", tab.id)))
-                .size_full()
-                .when(hover_focus, |column| {
-                    column.on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                        // Not mid-drag, nor while typing an address, which passing over another window would cut off.
-                        if event.pressed_button.is_none() && this.gesture.is_none() && !cx.has_active_drag() && !this.palette_open && !this.address_editing {
-                            this.focus_window(&hover_id, cx);
-                        }
-                    }))
-                })
-                .when(!self.tab_window, |column| {
-                    column.rounded(px(WINDOW_RADIUS as f32)).border_1().border_color(if active { accent } else { paint.border })
-                })
-                .on_drop(cx.listener(move |this, drag: &TabDrag, window, cx| this.drop_tab_on(&drag.0.id, &target, window.mouse_position(), cx)))
-                .shadow_md()
-                .bg(paint.secondary)
-                .overflow_hidden()
-                .when(!self.tab_window, |column| column.child(self.window_titlebar(tab, members, cx)))
-                .when(self.find_tab == tab.id && self.find.progress() > 0.0, |column| {
-                    column.child(div().h(px(FIND_H as f32 * self.find.progress())).flex_none().overflow_hidden().child(self.find_bar(cx)))
-                })
-                .child(match is_terminal(&tab.url) {
-                    true => div()
-                        // The shell occludes the root's capture handler, so a click here must itself take keys back
-                        // from a page that had them, and make this the active tab (else ⌘W closes the other one).
-                        .capture_any_mouse_down({
-                            let id = tab.id.clone();
-                            cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                                this.engine.focus_chrome();
-                                this.focus_window(&id, cx);
-                            })
-                        })
-                        // Only right clicks the program didn't take reach here; see TerminalView's handler.
-                        .on_mouse_down(MouseButton::Right, {
-                            let id = tab.id.clone();
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.close_menus();
-                                this.term_menu = Some((id.clone(), event.position));
-                                cx.notify();
-                            })
-                        })
-                        .flex_1()
-                        .min_h(px(0.))
-                        .mx(px(PAGE_INSET as f32))
-                        .mb(px(PAGE_INSET as f32))
-                        .rounded_b(px(PAGE_RADIUS as f32))
-                        .overflow_hidden()
-                        .bg(paint.bg)
-                        // Cached: the screen rebuilds only when the terminal itself notifies, not on every chrome repaint.
-                        .child(terminal::terminal_for(&tab.id, &tab.url, cx).cached(gpui::StyleRefinement::default().size_full())),
-                    false if is_blank(&tab.url) => div()
-                        .flex_1()
-                        .min_h(px(0.))
-                        .mx(px(PAGE_INSET as f32))
-                        .mb(px(PAGE_INSET as f32))
-                        .rounded_b(px(PAGE_RADIUS as f32))
-                        .overflow_hidden()
-                        .bg(paint.bg)
-                        .child(self.new_tab_page(tab, cx)),
-                    false => div().flex_1().min_h(px(0.)),
-                }),
-        );
-        if maximized {
-            return Some(shell.child(body));
-        }
-        Some(
-            div()
-                .absolute()
-                .left(px(frame.x - GRIP_OUT))
-                .top(px(frame.y - GRIP_OUT))
-                .w(px(frame.w + GRIP_OUT * 2.0))
-                .h(px(frame.h + GRIP_OUT * 2.0))
-                .child(shell.child(body))
-                .child(self.resize_grip(&tab.id, Edges::left(), cx))
-                .child(self.resize_grip(&tab.id, Edges::right(), cx))
-                .child(self.resize_grip(&tab.id, Edges::bottom(), cx))
-                .child(self.resize_grip(&tab.id, Edges::top(), cx))
-                .child(self.resize_grip(&tab.id, Edges::top_left(), cx))
-                .child(self.resize_grip(&tab.id, Edges::top_right(), cx))
-                .child(self.resize_grip(&tab.id, Edges::bottom_left(), cx))
-                .child(self.resize_grip(&tab.id, Edges::bottom_right(), cx)),
-        )
-    }
-
-    fn resize_grip(&self, tab_id: &str, edges: Edges, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = tab_id.to_string();
-        let name = format!(
-            "grip-{}-{}{}{}{}",
-            tab_id,
-            if edges.left { "l" } else { "" },
-            if edges.right { "r" } else { "" },
-            if edges.top { "t" } else { "" },
-            if edges.bottom { "b" } else { "" },
-        );
-        let mut grip = div()
-            .id(SharedString::from(name))
-            .absolute()
-            .occlude()
-            .cursor(resize_cursor(edges))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                this.begin_resize(&id, edges, event.position, cx);
-            }));
-        let corner = (edges.left || edges.right) && (edges.top || edges.bottom);
-        let band = px(GRIP_OUT + GRIP_IN);
-        let corner_size = px(GRIP_OUT + GRIP_CORNER);
-        if corner {
-            grip = grip.size(corner_size);
-            grip = if edges.left { grip.left(px(0.)) } else { grip.right(px(0.)) };
-            grip = if edges.top { grip.top(px(0.)) } else { grip.bottom(px(0.)) };
-        } else if edges.left || edges.right {
-            grip = grip.w(band).top(corner_size).bottom(corner_size);
-            grip = if edges.left { grip.left(px(0.)) } else { grip.right(px(0.)) };
-        } else {
-            grip = grip.h(band).left(corner_size).right(corner_size);
-            grip = if edges.top { grip.top(px(0.)) } else { grip.bottom(px(0.)) };
-        }
-        grip
-    }
-
-    /// Safari compact style: one row of nav, tabs and tools, where the shown tab is the address field.
-    fn window_titlebar(&self, tab: &browser_core::Tab, members: &[&browser_core::Tab], cx: &mut Context<Self>) -> gpui::Div {
-        if let Some(ext) = self.chrome.get(&tab.id).and_then(|chrome| chrome.panel.clone()) {
-            return self.panel_titlebar(&tab.id, &ext, cx);
-        }
-        let paint = paint(cx);
-        let id = tab.id.clone();
-        let nav = self.nav_controls(&tab.id, cx);
-        let tools = self.window_tools(&tab.id, cx);
-        let new_tab_id = tab.id.clone();
-        let new_tab = self.tool_button(format!("new-tab-{new_tab_id}"), Icons::plus(), false, cx, move |this, event, cx| {
-            this.click_new_tab(&new_tab_id, event.modifiers().shift, cx);
-        });
-        let bar = (tab.active && self.load_bar > 0.0).then(|| {
-            let fade = self.load_done.map_or(1.0, |at| 1.0 - (at.elapsed().as_secs_f32() / LOAD_FADE.as_secs_f32()).min(1.0));
-            div().absolute().left_0().bottom_0().h(px(2.)).w(relative(self.load_bar)).bg(paint.accent).opacity(fade)
-        });
-        // The bar goes after the title bar, whose opaque background would otherwise paint over it.
-        div().relative().child(
-            h_stack()
-                .id(SharedString::from(format!("title-{id}")))
-                .h(px(self.title_h() as f32))
-                .px(px(6.))
-                .items_center()
-                .gap(px(8.))
-                .bg(paint.surface)
-                .border_b_1()
-                .border_color(paint.border)
-                .cursor(CursorStyle::OpenHand)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.begin_move(&id, event.position, window, cx);
-                }))
-                // Buttons keep their size; the tabs shrink, and the empty space either side drags the window.
-                .child(self.hit_guard(format!("nav-guard-{}", tab.id), nav, cx).flex_none())
-                .children(self.guest_profile(&tab.id).map(|profile| profile_badge(&profile, true, 20., paint)))
-                .child(div().flex_1().min_w(px(8.)).h_full())
-                .child(self.compact_tabs(&tab.id, members, cx))
-                .child(self.hit_guard(format!("new-tab-guard-{}", tab.id), new_tab, cx).flex_none())
-                .child(div().flex_1().min_w(px(8.)).h_full())
-                .child(self.hit_guard(format!("tools-guard-{}", tab.id), tools, cx).flex_none()),
-        )
-        .children(bar)
-    }
-
-    /// Small centred tab pills; clicking the shown tab widens it into the address field.
-    fn compact_tabs(&self, front: &str, members: &[&browser_core::Tab], cx: &mut Context<Self>) -> gpui::Div {
-        let paint = paint(cx);
-        let mut row = h_stack().min_w(px(0.)).h_full().items_center().gap(px(2.)).text_size(paint.text(12.));
-        let ids = members.iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
-        for id in shown_row(self.reorder.as_ref(), &self.group_id(front), &ids) {
-            let Some(tab) = members.iter().find(|tab| tab.id == id) else {
-                // The gap for a tab dragged in from another window.
-                let width = self.reorder.as_ref().map_or(px(0.), |state| state.size.width);
-                row = row.child(
-                    div().id(SharedString::from(format!("ctab-{id}"))).relative().flex_none().w(width).h(px(self.pill_h())).child(self.measure_slot(&id, cx)),
-                );
-                continue;
-            };
-            let shown = tab.id == front;
-            if shown && tab.active && (self.address_editing || self.address_focused) {
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("ctab-{}", tab.id)))
-                        .relative()
-                        .left(self.slide_offset(&tab.id).x)
-                        .child(self.measure_slot(&tab.id, cx))
-                        .w(px(520.))
-                        .min_w(px(120.))
-                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.suppress_window_drag = true))
-                        .child(self.address_slot(tab, cx)),
-                );
-                continue;
-            }
-            let id = tab.id.clone();
-            let close_id = tab.id.clone();
-            let offset = self.slide_offset(&tab.id);
-            let hover_group = SharedString::from(format!("ctab-{id}"));
-            row = row.child(
-                h_stack()
-                    .id(SharedString::from(format!("ctab-{id}")))
-                    .group(hover_group.clone())
-                    .relative()
-                    .left(offset.x)
-                    .top(offset.y)
-                    // Shrinks to just the icon when the window is narrow.
-                    .min_w(px(28.))
-                    .max_w(px(160.))
-                    .h(px(self.pill_h()))
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .items_center()
-                    .rounded(px(8.))
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .when(shown, |pill| pill.bg(paint.secondary).text_color(paint.fg))
-                    .when(!shown, |pill| pill.text_color(paint.muted).hover(|style| style.bg(paint.secondary.opacity(0.6)).text_color(paint.fg)))
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, _| {
-                        this.suppress_window_drag = true;
-                        this.tab_press = Some(event.position);
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener({
-                        let id = id.clone();
-                        move |this, event: &MouseDownEvent, _, cx| {
-                            this.close_menus();
-                            this.tab_menu = Some((id.clone(), event.position));
-                            cx.notify();
-                        }
-                    }))
-                    .on_drag(TabDrag((*tab).clone()), {
-                        let grab = self.tab_grab.clone();
-                        move |_, at, _, cx| {
-                            grab.set(at);
-                            cx.new(|_| TabDragPreview)
-                        }
-                    })
-                    .when(self.picked(&tab.id, cx), |pill| pill.opacity(0.))
-                    .tooltip({
-                        let (text, watch) = (SharedString::from(full_title(tab)), cx.entity());
-                        move |_, cx| cx.new(|_| TabTip(text.clone(), watch.clone())).into()
-                    })
-                    .child(self.measure_slot(&tab.id, cx))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.click_tab(&id, cx)))
-                    // The close button takes the favicon's place on hover, as in Safari.
-                    .child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .size(px(16.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().group_hover(hover_group.clone(), |style| style.opacity(0.)).child(favicon(tab, false, cx)))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("ctab-close-{close_id}")))
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(4.))
-                                    .opacity(0.)
-                                    .group_hover(hover_group, |style| style.opacity(1.))
-                                    .hover(|style| style.bg(paint.border))
-                                    .child(Icons::cross_2().size(px(10.)).text_color(paint.fg))
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        this.close_tabs(vec![close_id.clone()], cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().min_w(px(0.)).truncate().child(tab_label(&tab.title, &tab.url)))
-                    // Plain http: an open padlock, as Safari's "Not Secure".
-                    .when(tab.url.starts_with("http://"), |pill| {
-                        pill.child(Icons::lock_open_1().flex_none().size(px(12.)).text_color(cx.theme().danger()))
-                    })
-                    .children(self.audio_button(tab, cx)),
-            );
-        }
-        row
-    }
-
-    /// `[icon] Name ──── [×]`: a side panel needs no address bar or navigation.
-    fn panel_titlebar(&self, tab_id: &str, ext: &str, cx: &mut Context<Self>) -> gpui::Div {
-        let paint = paint(cx);
-        let meta = self.ext_meta.get(ext).cloned().unwrap_or_default();
-        let (move_id, close_id) = (tab_id.to_string(), tab_id.to_string());
-        let close = self.tool_button(format!("close-{tab_id}"), Icons::cross_2(), false, cx, move |this, _, cx| {
-            this.close_tabs(vec![close_id.clone()], cx);
-        });
-        div().child(
-            h_stack()
-                .id(SharedString::from(format!("title-{tab_id}")))
-                .h(px(self.title_h() as f32))
-                .px(px(10.))
-                .items_center()
-                .gap(px(8.))
-                .bg(paint.surface)
-                .border_b_1()
-                .border_color(paint.border)
-                .cursor(CursorStyle::OpenHand)
-                .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.begin_move(&move_id, event.position, window, cx);
-                }))
-                .child(extension_icon(&meta.name, meta.icon.clone(), 16.))
-                .child(div().flex_1().min_w(px(0.)).truncate().text_size(paint.text(12.)).child(meta.name.clone()))
-                .child(self.hit_guard(format!("tools-guard-{tab_id}"), close, cx)),
-        )
-    }
-
-    fn hit_guard(&self, id: String, child: impl IntoElement, cx: &mut Context<Self>) -> gpui::Div {
-        div().child(
-            div()
-                .id(SharedString::from(id))
-                .flex()
-                .items_center()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| {
-                    this.suppress_window_drag = true;
-                }))
-                .child(child),
-        )
-    }
-
-    fn address_slot(&self, tab: &browser_core::Tab, cx: &mut Context<Self>) -> gpui::Div {
-        let paint = paint(cx);
-        // One input can only be drawn once: a blank tab's edit started from the page's big field is drawn there.
-        let editing = tab.active && !(is_blank(&tab.url) && self.address_in_page) && (self.address_editing || self.address_focused);
-        let pill = div()
-            .h(px(self.pill_h()))
-            .w_full()
-            .px(px(10.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .bg(paint.secondary)
-            .border_1()
-            .text_size(paint.text(12.));
-        if editing {
-            return self.address_field(pill.border_color(paint.accent.opacity(0.6)), 12., cx);
-        }
-        let id = tab.id.clone();
-        if is_terminal(&tab.url) {
-            return div().w_full().child(
-                pill.border_color(gpui::transparent_black())
-                    .text_color(if tab.active { paint.fg } else { paint.muted })
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(terminal::location(&tab.url))),
-            );
-        }
-        let (label, color) = if is_blank(&tab.url) {
-            ("Search or enter an address".to_string(), paint.muted)
-        } else {
-            (display_url(&tab.url), if tab.active { paint.fg } else { paint.muted })
-        };
-        div().w_full().child(
-            pill.id(SharedString::from(format!("address-{id}")))
-                .border_color(gpui::transparent_black())
-                .cursor_text()
-                .text_color(color)
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(label))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.focus_window(&id, cx);
-                    this.focus_address = true;
-                    cx.notify();
-                })),
-        )
-    }
-
-    /// The live address input inside `pill`, with suggestion keys and the bounds the suggestion list hangs from.
-    fn address_field(&self, pill: gpui::Div, size: f32, cx: &mut Context<Self>) -> gpui::Div {
-        let paint = paint(cx);
-        let watch = cx.entity();
-        pill.relative()
-            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.end_address_edit(window, cx)))
-            // The input turns these keys into actions; catching them first lets arrows move through suggestions instead of the caret.
-            .capture_action(cx.listener(|this, _: &bindings::Down, window, cx| this.address_key("down", window, cx)))
-            .capture_action(cx.listener(|this, _: &bindings::Up, window, cx| this.address_key("up", window, cx)))
-            .capture_action(cx.listener(|this, _: &bindings::Enter, window, cx| this.address_key("enter", window, cx)))
-            .capture_action(cx.listener(|this, _: &bindings::Tab, window, cx| this.address_key("tab", window, cx)))
-            .capture_action(cx.listener(|this, _: &bindings::Escape, window, cx| this.address_key("escape", window, cx)))
-            .child(canvas(move |bounds, _, cx| watch.update(cx, |view, _| view.address_bounds = Some(bounds)), |_, _, _, _| {}).absolute().size_full())
-            .child(
-                input(&self.address, cx)
-                    .placeholder("Search or enter an address")
-                    .cursor_color(paint.accent)
-                    .flex_1()
-                    .h_full()
-                    .text_size(paint.text(size))
-                    .text_color(paint.fg),
-            )
-    }
-
-    /// Drawn in place of a blank tab's page: bookmarks along the top, then a big address field over pinned and recently visited sites.
-    fn new_tab_page(&self, tab: &browser_core::Tab, cx: &mut Context<Self>) -> gpui::Div {
-        let paint = paint(cx);
-        let id = tab.id.clone();
-        let pill = div()
-            .h(px(46.))
-            .w_full()
-            .px(px(16.))
-            .gap(px(10.))
-            .rounded(px(12.))
-            .flex()
-            .items_center()
-            .bg(paint.secondary)
-            .border_1()
-            .shadow_sm()
-            .child(Icons::magnifying_glass().size(px(16.)).text_color(paint.muted));
-        let field = if tab.active && self.address_in_page && (self.address_editing || self.address_focused) {
-            self.address_field(pill.border_color(paint.accent.opacity(0.6)), 16., cx)
-        } else {
-            let open = id.clone();
-            div().w_full().child(
-                pill.id(SharedString::from(format!("home-field-{id}")))
-                    .border_color(paint.border)
-                    .cursor_text()
-                    .text_size(paint.text(16.))
-                    .text_color(paint.muted)
-                    .child("Search or enter an address")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.focus_window(&open, cx);
-                        this.focus_address = true;
-                        this.address_in_page = true;
-                        cx.notify();
-                    })),
-            )
-        };
-        let (bookmarks, recent) = {
-            let model = self.model.lock();
-            let bookmarks = model.bookmarks().unwrap_or_default();
-            // Pinned sites already have a tile; recent skips them too.
-            let mut hosts = bookmarks.iter().filter(|b| b.pinned).map(|b| site_host(&b.url)).collect::<HashSet<_>>();
-            let recent = model
-                .history()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|entry| hosts.insert(site_host(&entry.url)))
-                .take(8)
-                .collect::<Vec<_>>();
-            (bookmarks, recent)
-        };
-        let (pinned, saved): (Vec<_>, Vec<_>) = bookmarks.into_iter().partition(|b| b.pinned);
-        let action = |key: String, icon: gpui::Svg, run: WindowAction, cx: &mut Context<Self>| {
-            div()
-                .id(SharedString::from(key))
-                .size(px(18.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .bg(paint.surface)
-                .border_1()
-                .border_color(paint.border)
-                .hover(|style| style.bg(paint.secondary))
-                .child(icon.size(px(10.)).text_color(paint.fg))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    run(this, cx);
-                    cx.notify();
-                }))
-        };
-        let tile = |key: String, url: &str, title: &str, actions: gpui::Div, cx: &mut Context<Self>| {
-            let (window_id, open) = (id.clone(), url.to_string());
-            let name = if title.is_empty() { site_host(url) } else { title.to_string() };
-            v_stack()
-                .id(SharedString::from(key.clone()))
-                .group(SharedString::from(key.clone()))
-                .relative()
-                .w(px(72.))
-                .p(px(8.))
-                .gap(px(6.))
-                .items_center()
-                .rounded(px(10.))
-                .cursor_pointer()
-                .hover(|tile| tile.bg(paint.secondary))
-                .child(site_icon(url, 32., false))
-                .child(div().w_full().text_size(paint.text(11.)).text_center().truncate().child(name))
-                .child(h_stack().absolute().top(px(2.)).right(px(2.)).gap(px(2.)).opacity(0.).group_hover(SharedString::from(key), |style| style.opacity(1.)).child(actions))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.focus_window(&window_id, cx);
-                    this.commit_navigation(&open, cx);
-                }))
-        };
-        let mut column = v_stack().w_full().max_w(px(640.)).gap(px(20.)).child(field);
-        let mut grid = div().flex().flex_wrap().gap(px(8.));
-        for bookmark in pinned.iter().rev() {
-            let (edit, unpin) = (bookmark.clone(), bookmark.clone());
-            let actions = h_stack()
-                .gap(px(2.))
-                .child(action(format!("home-edit-{}-{id}", bookmark.id), Icons::pencil_1(), Box::new(move |this, cx| this.open_bookmark_editor(Some(&edit), cx)), cx))
-                .child(action(format!("home-unpin-{}-{id}", bookmark.id), Icons::cross_2(), Box::new(move |this, _| {
-                    let _ = this.model.lock().save_bookmark(Some(&unpin.id), &unpin.url, &unpin.title, false);
-                }), cx));
-            grid = grid.child(tile(format!("home-pin-{}-{id}", bookmark.id), &bookmark.url, &bookmark.title, actions, cx));
-        }
-        grid = grid.child(
-            v_stack()
-                .id(SharedString::from(format!("home-add-{id}")))
-                .w(px(72.))
-                .p(px(8.))
-                .gap(px(6.))
-                .items_center()
-                .rounded(px(10.))
-                .cursor_pointer()
-                .text_color(paint.muted)
-                .hover(|tile| tile.bg(paint.secondary))
-                .child(div().size(px(32.)).flex().items_center().justify_center().rounded_full().bg(paint.secondary).child(Icons::plus().size(px(14.))))
-                .child(div().text_size(paint.text(11.)).child("Add"))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.open_bookmark_editor(None, cx))),
-        );
-        column = column.child(v_stack().gap(px(6.)).child(self.section_label("Pinned", paint)).child(grid));
-        if !recent.is_empty() {
-            let mut grid = div().flex().flex_wrap().gap(px(8.));
-            for (index, entry) in recent.into_iter().enumerate() {
-                let (url, title) = (entry.url.clone(), entry.title.clone());
-                let actions = h_stack().child(action(format!("home-pin-recent-{index}-{id}"), Icons::drawing_pin(), Box::new(move |this, _| {
-                    let _ = this.model.lock().save_bookmark(None, &url, &title, true);
-                }), cx));
-                grid = grid.child(tile(format!("home-recent-{index}-{id}"), &entry.url, &entry.title, actions, cx));
-            }
-            column = column.child(v_stack().gap(px(6.)).child(self.section_label("Recent", paint)).child(grid));
-        }
-        // Bookmarks as a bar of chips along the top, like a bookmarks bar.
-        let mut bar = div().w_full().flex().flex_wrap().justify_center().gap(px(6.)).px(px(16.)).pt(px(12.));
-        for bookmark in saved.iter().take(12) {
-            let (window_id, open) = (id.clone(), bookmark.url.clone());
-            let name = if bookmark.title.is_empty() { site_host(&bookmark.url) } else { bookmark.title.clone() };
-            bar = bar.child(
-                h_stack()
-                    .id(SharedString::from(format!("home-mark-{}-{id}", bookmark.id)))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .gap(px(6.))
-                    .items_center()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(paint.border)
-                    .bg(paint.secondary)
-                    .text_size(paint.text(12.))
-                    .cursor_pointer()
-                    .hover(|chip| chip.border_color(paint.accent.opacity(0.5)))
-                    .child(site_icon(&bookmark.url, 14., false))
-                    .child(div().max_w(px(160.)).truncate().child(name))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.focus_window(&window_id, cx);
-                        this.commit_navigation(&open, cx);
-                    })),
-            );
-        }
-        if saved.len() > 12 {
-            bar = bar.child(
-                div()
-                    .id(SharedString::from(format!("home-marks-more-{id}")))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(8.))
-                    .text_size(paint.text(12.))
-                    .text_color(paint.muted)
-                    .cursor_pointer()
-                    .hover(|chip| chip.bg(paint.secondary))
-                    .child(format!("{} more", saved.len() - 12))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.popover = Some(Popover::Bookmarks);
-                        cx.notify();
-                    })),
-            );
-        }
-        v_stack()
-            .size_full()
-            .when(!saved.is_empty(), |page| page.child(bar))
-            .child(div().flex_1().flex().justify_center().pt(relative(0.14)).px(px(24.)).child(column))
-    }
-
-    fn nav_controls(&self, tab_id: &str, cx: &mut Context<Self>) -> gpui::Div {
-        if self.model.lock().tabs.iter().any(|tab| tab.id == tab_id && is_terminal(&tab.url)) {
-            return h_stack();
-        }
-        let back_id = tab_id.to_string();
-        let forward_id = tab_id.to_string();
-        h_stack()
-            .items_center()
-            .gap(px(2.))
-            .child(self.tool_button(format!("back-{back_id}"), Icons::arrow_left(), true, cx, move |this, _, cx| {
-                this.focus_window(&back_id, cx);
-                this.back();
-            }))
-            .child(self.tool_button(format!("forward-{forward_id}"), Icons::arrow_right(), true, cx, move |this, _, cx| {
-                this.focus_window(&forward_id, cx);
-                this.forward();
-            }))
-    }
-
-    fn window_tools(&self, tab_id: &str, cx: &mut Context<Self>) -> gpui::Div {
-        let reload_id = tab_id.to_string();
-        let loading = self.engine.progress(tab_id).is_some();
-        let bookmark_id = tab_id.to_string();
-        let shot_id = tab_id.to_string();
-        let min_id = tab_id.to_string();
-        let zoom_id = tab_id.to_string();
-        let close_id = tab_id.to_string();
-        let maximized = self.chrome.get(tab_id).is_some_and(|chrome| chrome.maximized);
-        let zoom_icon = if maximized { Icons::exit_full_screen() } else { Icons::enter_full_screen() };
-        let keep_id = tab_id.to_string();
-        let peek = self.chrome.get(tab_id).is_some_and(|chrome| chrome.peek);
-        let bookmarked = {
-            let model = self.model.lock();
-            model.tabs.iter().find(|tab| tab.id == tab_id).is_some_and(|tab| model.is_bookmarked(&tab.url).unwrap_or_default())
-        };
-        h_stack()
-            .items_center()
-            .gap(px(2.))
-            .when(peek, |row| row.child(self.tool_button(format!("keep-{keep_id}"), Icons::open_in_new_window(), false, cx, move |this, _, cx| {
-                // Placed afresh like any new window: tiled, or cascaded in a free space.
-                if let Some(entry) = this.chrome.get_mut(&keep_id) {
-                    (entry.peek, entry.frame) = (false, None);
-                }
-                this.focus_window(&keep_id, cx);
-            })))
-            // While the page loads, Reload becomes Stop, as in Safari.
-            .child(self.tool_button(format!("reload-{reload_id}"), if loading { Icons::cross_2() } else { Icons::reload() }, false, cx, move |this, _, cx| {
-                this.focus_window(&reload_id, cx);
-                match this.engine.progress(&reload_id) {
-                    Some(_) => this.engine.stop(&reload_id),
-                    None => this.reload(),
-                }
-            }))
-            .child(self.tool_button(format!("bookmark-{bookmark_id}"), if bookmarked { Icons::star_filled() } else { Icons::star() }, false, cx, move |this, _, cx| {
-                this.focus_window(&bookmark_id, cx);
-                this.bookmark();
-            }))
-            .child(self.tool_button(format!("shot-{shot_id}"), Icons::camera(), false, cx, move |this, event, cx| {
-                this.focus_window(&shot_id, cx);
-                if let ClickEvent::Mouse(click) = event {
-                    this.shot_menu = Some((shot_id.clone(), click.down.position));
-                }
-            }))
-            .child(div().w(px(1.)).h(px(16.)).mx(px(4.)).bg(paint(cx).border))
-            .child(self.tool_button(format!("min-{min_id}"), Icons::minus(), false, cx, move |this, _, cx| this.minimize_window(&min_id, cx)))
-            .child(self.tool_button(format!("zoom-{zoom_id}"), zoom_icon, false, cx, move |this, _, cx| this.toggle_maximize(&zoom_id, cx)))
-            .child(self.tool_button(format!("close-{close_id}"), Icons::cross_2(), false, cx, move |this, _, cx| this.close_window(&close_id, cx)))
-    }
-
-    fn minimize_window(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn minimize_window(&mut self, id: &str) {
         let entry = self.chrome.entry(id.to_string()).or_default();
         entry.minimized = true;
         entry.maximized = false;
-        cx.notify();
+        if !self.reduce_motion {
+            self.shelving.insert(id.to_string(), Shelving { into: true, since: Instant::now(), started: false });
+        }
+        self.notify();
     }
 
-    fn toggle_maximize(&mut self, id: &str, cx: &mut Context<Self>) {
+    /// Minimized and out of sight: a window flying into the shelf shows until it lands.
+    fn shelved(&self, id: &str) -> bool {
+        self.chrome.get(id).is_some_and(|entry| entry.minimized) && !self.shelving.get(id).is_some_and(|shelving| shelving.into)
+    }
+
+    /// Starts the flights asked for since the last frame, once the windows and the shelf's chips are placed.
+    fn start_shelving(&mut self) {
+        let Some(stage) = self.stage_bounds else {
+            return;
+        };
+        let (ox, oy) = (f64::from(stage.origin.x), f64::from(stage.origin.y));
+        let waiting = self.shelving.iter().filter(|(_, shelving)| !shelving.started).map(|(id, _)| id.clone()).collect::<Vec<_>>();
+        for id in waiting {
+            if let (Some(frame), Some(chip)) = (self.visual_frame(&id), self.shelf_rects.get(&id).cloned()) {
+                let shell = LogicalRect { x: ox + f64::from(frame.x), y: oy + f64::from(frame.y), width: f64::from(frame.w), height: f64::from(frame.h) };
+                let into = self.shelving.get(&id).is_some_and(|shelving| shelving.into);
+                self.engine.morph_window(&id, &self.group_id(&id), shell, chip, into);
+            }
+            if let Some(shelving) = self.shelving.get_mut(&id) {
+                shelving.started = true;
+            }
+        }
+    }
+
+    fn toggle_maximize(&mut self, id: &str) {
         let next = !self.chrome.get(id).is_some_and(|chrome| chrome.maximized);
         for chrome in self.chrome.values_mut() {
             chrome.maximized = false;
@@ -4266,14 +3508,14 @@ impl BrowserWindow {
         let entry = self.chrome.entry(id.to_string()).or_default();
         entry.maximized = next;
         entry.minimized = false;
-        self.focus_window(id, cx);
+        self.focus_window(id);
     }
 
     /// Closes every tab of the window holding `id`.
-    fn close_window(&mut self, id: &str, cx: &mut Context<Self>) {
+    fn close_window(&mut self, id: &str) {
         let group = self.group_id(id);
         let members = self.chrome.keys().filter(|other| self.group_of(other) == group).cloned().collect::<Vec<_>>();
-        self.close_tabs(members, cx);
+        self.close_tabs(members);
     }
 
     /// The shown window nearest the active one in direction `dir`.
@@ -4293,7 +3535,7 @@ impl BrowserWindow {
     }
 
     /// Tiled: trades places with the neighbour that way. Free: snaps to that half of the stage.
-    fn move_window(&mut self, dir: Dir, cx: &mut Context<Self>) {
+    fn move_window(&mut self, dir: Dir) {
         let Some(active) = self.active_tab_id() else {
             return;
         };
@@ -4318,8 +3560,8 @@ impl BrowserWindow {
                 (entry.snap, entry.frame, entry.maximized) = (Some(snap), Some(fitted), false);
             }
         }
-        self.place_windows();
-        cx.notify();
+        let _ = self.place_windows();
+        self.notify();
     }
 
     /// Switches to the next space (`step` 1) or the previous one (-1), in the order the spaces bar shows.
@@ -4339,395 +3581,7 @@ impl BrowserWindow {
         }
     }
 
-    fn tool_button(
-        &self,
-        id: String,
-        icon: gpui::Svg,
-        prominent: bool,
-        cx: &mut Context<Self>,
-        action: impl Fn(&mut Self, &ClickEvent, &mut Context<Self>) + 'static,
-    ) -> gpuikit::elements::icon_button::IconButton {
-        // Sized to the title bar so the bar sets the height, not its buttons.
-        let size = self.pill_h();
-        let icon_size = if prominent { size * 0.75 } else { size * 0.65 };
-        let button = icon_button(id, icon).box_size(rems(size / 16.)).icon_size(rems(icon_size / 16.));
-        button.on_click(cx.listener(move |this, event: &ClickEvent, _, cx| action(this, event, cx)))
-    }
-
-    fn titlebar(
-        &self,
-        sessions: &[browser_core::Session],
-        all_tabs: &[browser_core::Tab],
-        active_session: &str,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
-        let paint = paint(cx);
-        let mut spaces = h_stack().flex_none().items_center().gap(px(6.));
-        let closable = sessions.len() > 1;
-        for session in sessions {
-            let id = session.id.clone();
-            let close_id = session.id.clone();
-            let hover_group = SharedString::from(format!("space-{id}"));
-            let active = session.id == active_session;
-            let members = all_tabs.iter().filter(|tab| tab.session_id == session.id).collect::<Vec<_>>();
-            let watch = cx.entity();
-            let chip_id = id.clone();
-            spaces = spaces.child(
-                h_stack()
-                    .id(SharedString::from(format!("space-{id}")))
-                    .group(hover_group.clone())
-                    .relative()
-                    .h(px(22.))
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .text_size(paint.text(12.))
-                    .cursor_pointer()
-                    .text_color(if active { paint.fg } else { paint.muted })
-                    .when(active, |chip| chip.bg(paint.secondary))
-                    .when(!active, |chip| chip.hover(|style| style.bg(paint.secondary.opacity(0.5)).text_color(paint.fg)))
-                    .when(closable || (self.model.detached.is_some() && !self.tab_window), |chip| {
-                        let watch = cx.entity();
-                        let (space, name) = (session.id.clone(), session.name.clone());
-                        chip.on_drag(SpaceDrag, move |_, _, _, cx| {
-                            watch.update(cx, |view, _| view.space_drag = Some(space.clone()));
-                            let colors = crate::window::paint(cx);
-                            cx.new(|_| SpaceDragPreview(name.clone().into(), colors))
-                        })
-                    })
-                    .child(canvas(move |bounds, _, cx| watch.update(cx, |view, _| view.space_chips.push((chip_id, bounds))), |_, _, _, _| {}).absolute().size_full())
-                    .child(favicon_stack(&members, if active { paint.secondary } else { paint.surface }, cx))
-                    .map(|chip| match self.space_rename.as_deref() == Some(session.id.as_str()) {
-                        true => chip.child(input(&self.space_input, cx).w(px(96.)).text_size(paint.text(12.)).text_color(paint.fg)),
-                        false => chip.child(session.name.clone()),
-                    })
-                    .when(closable, |chip| {
-                        chip.child(
-                            div()
-                                .id(SharedString::from(format!("space-close-{close_id}")))
-                                .absolute()
-                                .top(px(-4.))
-                                .left(px(-4.))
-                                .size(px(14.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(paint.muted)
-                                .border_1()
-                                .border_color(paint.surface)
-                                .opacity(0.)
-                                .group_hover(hover_group, |style| style.opacity(1.))
-                                .child(Icons::cross_2().size(px(9.)).text_color(paint.surface))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.with_model(|model| { let _ = model.delete_session(&close_id); });
-                                    this.refresh_url(cx);
-                                })),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                        if event.click_count() == 2 {
-                            let name = this.model.lock().sessions.iter().find(|s| s.id == id).map(|s| s.name.clone()).unwrap_or_default();
-                            this.space_input.update(cx, |input, cx| input.set_content_silent(name, cx));
-                            this.space_rename = Some(id.clone());
-                            this.engine.focus_chrome();
-                            let field = this.space_input.clone();
-                            window.defer(cx, move |window, cx| window.focus(&field.focus_handle(cx), cx));
-                            cx.notify();
-                            return;
-                        }
-                        this.with_model(|model| { let _ = model.switch_session(&id); });
-                        this.refresh_url(cx);
-                    })),
-            );
-        }
-        if self.model.detached.is_none() {
-            spaces = spaces.child(self.tool_button("new-space".to_string(), Icons::plus(), false, cx, |this, _, cx| {
-                this.with_model(|model| { let _ = model.create_session(); });
-                this.refresh_url(cx);
-            }));
-        }
-        h_stack()
-            .h(px(self.titlebar_h()))
-            .w_full()
-            .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .pl(px(80.))
-            .pr(px(8.))
-            .bg(paint.surface)
-            .border_b_1()
-            .border_color(paint.border)
-            .when(self.model.detached.is_none(), |bar| {
-                // Where torn-off windows and spaces are dropped to come back.
-                let main = cx.entity().downgrade();
-                bar.child(canvas(move |bounds, window, _| MAIN_BAR.with(|cell| *cell.borrow_mut() = Some((main, gpui::Window::window_handle(window), bounds))), |_, _, _, _| {}).absolute().size_full())
-            })
-            .when_some(self.tab_window.then(|| self.window_front(all_tabs, active_session)).flatten(), |bar, (front, _)| {
-                bar.child(self.nav_controls(&front, cx))
-            })
-            // Equal flex on both sides keeps the spaces centred in the bar.
-            .child(self.bar_area(cx).flex_1())
-            .child(if self.tab_window { self.window_tabs(all_tabs, active_session, cx) } else { spaces })
-            .child(
-                h_stack()
-                    .flex_1()
-                    .h_full()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(self.bar_area(cx).flex_1())
-                    // Torn-off windows: the visible way back, besides dropping the title bar on the main one.
-                    .when(self.model.detached.is_some(), |row| {
-                        row.child(
-                            icon_button("merge-into-main", Icons::exit())
-                                .box_size(rems(1.375))
-                                .icon_size(rems(1.0))
-                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.merge_into_main(window, cx))),
-                        )
-                    })
-                    .when_some(self.restart_to_update(cx), |row, button| row.child(button))
-                    .child(self.pinned_extensions(cx))
-                    .child(icon_button("find-toggle", Icons::magnifying_glass()).box_size(rems(1.375)).icon_size(rems(0.875)).selected(self.find_here()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if this.find_here() {
-                            this.close_find();
-                        } else {
-                            this.open_find(cx);
-                        }
-                        cx.notify();
-                    })))
-                    .child(
-                        icon_button("history-toggle", Icons::file_text())
-                            .box_size(rems(1.375))
-                            .icon_size(rems(1.0))
-                            .selected(self.popover == Some(Popover::History) || self.history_modal)
-                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| this.toggle_popover(Popover::History, event, cx))),
-                    )
-                    .child(
-                        icon_button("bookmarks-toggle", Icons::bookmark())
-                            .box_size(rems(1.375))
-                            .icon_size(rems(0.875))
-                            .selected(self.popover == Some(Popover::Bookmarks))
-                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| this.toggle_popover(Popover::Bookmarks, event, cx))),
-                    )
-                    .child(
-                        icon_button("extensions-toggle", gpui::svg().path(crate::PUZZLE_ICON))
-                            .box_size(rems(1.375))
-                            .icon_size(rems(1.0))
-                            .selected(self.popover == Some(Popover::Extensions))
-                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| this.toggle_popover(Popover::Extensions, event, cx))),
-                    ),
-            )
-    }
-
-    /// Accent pill shown once an update is downloaded and staged.
-    fn restart_to_update(&self, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        if !matches!(crate::update::status(cx), crate::update::Status::Ready { .. }) {
-            return None;
-        }
-        let paint = paint(cx);
-        Some(
-            h_stack()
-                .id("restart-to-update")
-                .flex_none()
-                .h(px(22.))
-                .px(px(9.))
-                .mr(px(4.))
-                .gap(px(5.))
-                .items_center()
-                .rounded(px(6.))
-                .bg(paint.accent)
-                .text_color(paint.bg)
-                .text_size(paint.text(12.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .cursor_pointer()
-                .hover(|style| style.opacity(0.88))
-                .active(|style| style.opacity(0.75))
-                .child(Icons::reload().size(px(12.)).text_color(paint.bg))
-                .child("Restart to Update")
-                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| crate::update::restart(cx))),
-        )
-    }
-
-    /// Blob hanging from the title bar; hovering grows it into a shelf of this space's windows.
-    fn dock(&self, tabs: &[browser_core::Tab], cx: &mut Context<Self>) -> gpui::Div {
-        let p = self.dock_progress();
-        let active = self.active_tab_id().map(|id| self.group_id(&id));
-        let mut groups: Vec<(String, Vec<&browser_core::Tab>)> = Vec::new();
-        for tab in tabs {
-            let group = self.group_id(&tab.id);
-            match groups.iter_mut().find(|(id, _)| *id == group) {
-                Some((_, members)) => members.push(tab),
-                None => groups.push((group, vec![tab])),
-            }
-        }
-        // Dynamic Island: always black, light marks on top, in either theme.
-        let island = gpui::black();
-        let ink = gpui::white();
-        let tile = |id: SharedString, width: f32| {
-            div()
-                .id(id)
-                .relative()
-                .flex_none()
-                .w(px(width))
-                .h(px(DOCK_TILE_H))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .cursor_pointer()
-        };
-        let mut shelf = h_stack().flex_none().items_center().gap(px(DOCK_GAP));
-        let mut count = 0;
-        for (group, members) in &groups {
-            let Some(front) = members.iter().find(|tab| self.is_front(&tab.id)).copied() else {
-                continue;
-            };
-            count += 1;
-            let id = front.id.clone();
-            let minimized = self.chrome.get(&id).is_some_and(|chrome| chrome.minimized);
-            let current = active.as_deref() == Some(group.as_str());
-            shelf = shelf.child(
-                tile(SharedString::from(format!("dock-{group}")), DOCK_ITEM_W)
-                    .when(current, |item| item.bg(ink.opacity(0.16)))
-                    .when(!current, |item| item.hover(|style| style.bg(ink.opacity(0.08))))
-                    .when(minimized, |item| item.opacity(0.45))
-                    .child(favicon_stack(members, island, cx))
-                    .when(members.len() > 1, |item| {
-                        item.child(
-                            div()
-                                .absolute()
-                                .top(px(0.))
-                                .right(px(0.))
-                                .min_w(px(14.))
-                                .h(px(14.))
-                                .px(px(3.))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .bg(ink.opacity(0.22))
-                                .text_size(px(9.))
-                                .text_color(ink)
-                                .child(members.len().to_string()),
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.focus_window(&id, cx))),
-            );
-        }
-        let shelf = shelf
-            .child(div().flex_none().w(px(1.)).h(px(18.)).bg(ink.opacity(0.18)))
-            .child(
-                tile("dock-new".into(), DOCK_NEW_W)
-                    .hover(|style| style.bg(ink.opacity(0.08)))
-                    .child(Icons::plus().size(px(14.)).text_color(ink.opacity(0.7)))
-                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                        let shift = event.modifiers().shift;
-                        this.with_model(|model| { let _ = model.create_tab(&if shift { TERMINAL_URL.into() } else { model.settings.new_tab_url() }); });
-                        this.focus_address = !shift;
-                        this.refresh_url(cx);
-                    })),
-            )
-            .child(
-                tile("dock-tile".into(), DOCK_NEW_W)
-                    .hover(|style| style.bg(ink.opacity(0.08)))
-                    // Tiles while the space auto-tiles; overlapping squares while its windows float freely.
-                    .child(if self.free_space() { Icons::stack() } else { Icons::layout() }.size(px(14.)).text_color(ink.opacity(0.7)))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        let session = this.model.lock().active_session_id.clone();
-                        this.toggle_free(&session, cx);
-                    })),
-            );
-        // Every child has a fixed width, so the island opens to exactly fit its content.
-        let shelf_w = DOCK_PAD * 2.0 + count as f32 * (DOCK_ITEM_W + DOCK_GAP) + 1.0 + (DOCK_GAP + DOCK_NEW_W) * 2.0;
-        let lerp = |a: f32, b: f32| a + (b - a) * p;
-        let height = lerp(DOCK_REST_H, DOCK_OPEN_H);
-        // A capsule at every size, like the island. No shadow: it would darken the chrome around it
-        // but not the pages, which show through holes in the chrome.
-        let radius = height / 2.0;
-        div()
-            .absolute()
-            .top(px(self.titlebar_h()))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                // Padding widens the hover target well past the resting pill.
-                div()
-                    .id("dock")
-                    .pt(px(lerp(2., 6.)))
-                    .px(px(28.))
-                    .pb(px(12.))
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_dock(*hovered, cx)))
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(lerp(DOCK_REST_W, shelf_w)))
-                            .h(px(height))
-                            .overflow_hidden()
-                            .rounded(px(radius))
-                            .bg(island)
-                            // The island floats over window title bars: a press on it must not reach the buttons beneath.
-                            // Not `occlude`, which would also unhover the hover zone around it and shut the dock.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(measure_overlay(f64::from(radius), cx))
-                            .child(
-                                // Laid out at full height and slid down into view, so items never squash while the island grows.
-                                h_stack()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .top(px(lerp(-8., 0.)))
-                                    .h(px(DOCK_OPEN_H))
-                                    .items_center()
-                                    .justify_center()
-                                    .opacity(((p - 0.3) / 0.7).clamp(0., 1.))
-                                    .child(shelf),
-                            ),
-                    ),
-            )
-    }
-
-    /// Empty title bar space. In a torn-off window, dragging it onto the main window's bar merges the two.
-    fn bar_area(&self, cx: &mut Context<Self>) -> gpui::Div {
-        if self.model.detached.is_none() {
-            return drag_area();
-        }
-        div().h_full().on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, window, cx| {
-            if event.click_count == 2 {
-                window.titlebar_double_click();
-                return;
-            }
-            let before = window.bounds().origin;
-            // AppKit runs the move in its own loop and returns on release; the grab point stays put in the window.
-            window.start_window_move();
-            let after = window.bounds().origin;
-            if after != before && over_main_bar(after + event.position, cx) {
-                this.merge_into_main(window, cx);
-            }
-        }))
-    }
-
-    /// The torn-off window's tabs, with back/forward and new tab, in the title bar's centre.
-    fn window_tabs(&self, all_tabs: &[browser_core::Tab], session: &str, cx: &mut Context<Self>) -> gpui::Div {
-        let Some((front, members)) = self.window_front(all_tabs, session) else {
-            return h_stack();
-        };
-        let new_tab_id = front.clone();
-        let new_tab = self.tool_button(format!("new-tab-{new_tab_id}"), Icons::plus(), false, cx, move |this, event, cx| {
-            this.click_new_tab(&new_tab_id, event.modifiers().shift, cx);
-        });
-        h_stack()
-            .flex_none()
-            .h_full()
-            .items_center()
-            .gap(px(8.))
-            .child(self.compact_tabs(&front, &members, cx))
-            .child(new_tab)
-    }
-
+    /// A torn-off window's title bar: what its native spaces and tools don't cover drags the window.
     /// The shown tab of a torn-off window and all its tabs in order.
     fn window_front<'a>(&self, all_tabs: &'a [browser_core::Tab], session: &str) -> Option<(String, Vec<&'a browser_core::Tab>)> {
         let mut members = all_tabs.iter().filter(|tab| tab.session_id == session).collect::<Vec<_>>();
@@ -4738,11 +3592,11 @@ impl BrowserWindow {
     }
 
     /// Gives this torn-off window's pages and layout back to the main window and closes this one.
-    fn merge_into_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn merge_into_main(&mut self) {
         let Some(own) = self.model.detached.clone() else {
             return;
         };
-        let Some(main) = MAIN_BAR.with(|cell| cell.borrow().as_ref().and_then(|(main, ..)| main.upgrade())) else {
+        let Some(main) = crate::main_window() else {
             return;
         };
         let ids = self.model.lock().tabs.iter().filter(|tab| tab.session_id == own).map(|tab| tab.id.clone()).collect::<Vec<_>>();
@@ -4757,12 +3611,15 @@ impl BrowserWindow {
             }
         }
         let tab_window = self.tab_window;
-        window.remove_window();
-        main.update(cx, |main, cx| main.take_back(&own, tab_window, pages, chrome, cx));
+        self.shell.close();
+        crate::update(main, |main| {
+            main.take_back(&own, tab_window, pages, chrome);
+            main.notify();
+        });
     }
 
     /// Main window: takes back a torn-off space, or a torn-off window into the space it shows now.
-    fn take_back(&mut self, space: &str, tab_window: bool, pages: Vec<(String, LiveTab)>, chrome: HashMap<String, TabChrome>, cx: &mut Context<Self>) {
+    fn take_back(&mut self, space: &str, tab_window: bool, pages: Vec<(String, LiveTab)>, chrome: HashMap<String, TabChrome>) {
         let first = pages.first().map(|(id, _)| id.clone());
         for (id, page) in pages {
             self.engine.adopt_tab(&id, page);
@@ -4777,7 +3634,7 @@ impl BrowserWindow {
             self.with_model(|model| {
                 let _ = model.switch_session(space);
             });
-            self.refresh_url(cx);
+            self.refresh_url();
             return;
         }
         let profile = self.model.lock().sessions.iter().find(|s| s.id == space).map(|s| s.profile_id.clone());
@@ -4796,32 +3653,32 @@ impl BrowserWindow {
             let _ = model.delete_session(space);
         });
         if let Some(id) = first {
-            self.focus_window(&id, cx);
+            self.focus_window(&id);
         }
-        self.refresh_url(cx);
+        self.refresh_url();
     }
 
     /// Moves the window holding `id` into a new space and opens that space in an OS window at `at` (screen point).
-    fn detach_window(&mut self, id: &str, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    fn detach_window(&mut self, id: &str, at: Point) {
         let group = self.group_id(id);
         let ids = self.chrome.keys().filter(|other| self.group_of(other) == group).cloned().collect::<Vec<_>>();
-        self.detach_tabs(&ids, at, cx);
+        self.detach_tabs(&ids, at);
     }
 
     /// Moves `ids` into a new space and opens that space in an OS window at `at` (screen point).
-    fn detach_tabs(&mut self, ids: &[String], at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    fn detach_tabs(&mut self, ids: &[String], at: Point) {
         let Ok(space) = self.with_model(|model| model.create_empty_session()) else {
             return;
         };
         self.with_model(|model| {
-            let _ = model.move_tabs_to_session(&ids, &space);
+            let _ = model.move_tabs_to_session(ids, &space);
         });
-        self.open_space_window(&space, true, at, cx);
+        self.open_space_window(&space, true, at);
     }
 
     /// Hands `space` with its live pages and window layout to a new OS window at `at` (screen point).
     /// `tab_window`: `space` is a hidden one holding a torn-off window.
-    fn open_space_window(&mut self, space: &str, tab_window: bool, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    fn open_space_window(&mut self, space: &str, tab_window: bool, at: Point) {
         if self.model.detached.is_some() {
             return;
         }
@@ -4850,39 +3707,41 @@ impl BrowserWindow {
         self.order.retain(|id| !ids.contains(id));
         let (model, extensions, space) = (self.model.shared.clone(), self.engine.extensions().clone(), space.to_string());
         // A grab near the title bar's left end, so the new window lands under the pointer.
-        let at = at - gpui::point(px(80.), px(16.));
-        cx.defer(move |cx| open_space(cx, model, extensions, space, tab_window, pages, chrome, at));
-        self.refresh_url(cx);
+        let at = at - point(80., 16.);
+        crate::defer(move || open_space(model, extensions, space, tab_window, pages, chrome, at));
+        self.refresh_url();
     }
 
     /// Opens a new tab inside the window holding `id`, sharing its frame. `None` opens the new-tab page
     /// with the address field focused.
-    pub(crate) fn new_tab_in(&mut self, id: &str, url: Option<&str>, cx: &mut Context<Self>) {
+    pub(crate) fn new_tab_in(&mut self, id: &str, url: Option<&str>) {
         if self.chrome.get(id).is_some_and(|chrome| chrome.panel.is_some()) {
             // A side panel holds only its extension page: the new tab gets a regular window.
-            let Ok(new) = self.with_model(|model| model.create_tab(&url.map_or_else(|| model.settings.new_tab_url(), str::to_string))) else {
+            let page = url.map_or_else(|| self.new_tab_url(), str::to_string);
+            let Ok(new) = self.with_model(|model| model.create_tab(&page)) else {
                 return;
             };
-            self.focus_window(&new, cx);
+            self.focus_window(&new);
             self.focus_address = url.is_none();
             return;
         }
         let group = self.group_id(id);
         let mut chrome = self.chrome.get(id).cloned().unwrap_or_default();
         chrome.window = Some(group);
-        let created = self.with_model(|model| model.create_tab_beside(&url.map_or_else(|| model.settings.new_tab_url(), str::to_string), id));
+        let page = url.map_or_else(|| self.new_tab_url(), str::to_string);
+        let created = self.with_model(|model| model.create_tab_beside(&page, id));
         let Ok(new) = created else {
             return;
         };
         self.chrome.insert(new.clone(), chrome);
-        self.focus_window(&new, cx);
+        self.focus_window(&new);
         self.focus_address = url.is_none();
     }
 
     /// A link opened from tab `from`'s page: the new tab lands right after `from` and the tabs it
     /// opened before, so several links keep their order.
-    fn open_from(&mut self, from: &str, url: &str, cx: &mut Context<Self>) {
-        self.new_tab_in(from, Some(url), cx);
+    fn open_from(&mut self, from: &str, url: &str) {
+        self.new_tab_in(from, Some(url));
         let Some(child) = self.active_tab_id().filter(|child| child != from) else {
             return;
         };
@@ -4895,50 +3754,50 @@ impl BrowserWindow {
     }
 
     /// Links opened from other apps: ask which profile takes them, or use the active one.
-    pub(crate) fn open_external(&mut self, urls: Vec<String>, cx: &mut Context<Self>) {
+    pub(crate) fn open_external(&mut self, urls: Vec<String>) {
         let (ask, active) = {
             let model = self.model.lock();
             (model.settings.ask_link_profile && model.profiles.len() > 1, model.active_profile_id.clone())
         };
         if ask {
             self.pending_links.extend(urls);
-            cx.notify();
+            self.notify();
         } else {
-            self.open_links_in(&active, urls, cx);
+            self.open_links_in(&active, urls);
         }
     }
 
     /// Switches to `profile` and opens each link in a new tab, as Cmd+T would.
-    pub(crate) fn open_links_in(&mut self, profile: &str, urls: Vec<String>, cx: &mut Context<Self>) {
+    pub(crate) fn open_links_in(&mut self, profile: &str, urls: Vec<String>) {
         if self.model.lock().active_profile_id != profile {
             self.with_model(|model| { let _ = model.switch_profile(profile); });
-            self.refresh_url(cx);
+            self.refresh_url();
         }
         for url in urls {
             match self.active_tab_id() {
-                Some(id) => self.new_tab_in(&id, Some(&url), cx),
+                Some(id) => self.new_tab_in(&id, Some(&url)),
                 None => {
                     if let Ok(id) = self.with_model(|model| model.create_tab(&url)) {
-                        self.focus_window(&id, cx);
+                        self.focus_window(&id);
                     }
                 }
             }
         }
-        cx.notify();
+        self.notify();
     }
 
     /// The + button: a new tab in the window holding `id`, or a terminal with Shift held.
-    fn click_new_tab(&mut self, id: &str, shift: bool, cx: &mut Context<Self>) {
+    fn click_new_tab(&mut self, id: &str, shift: bool) {
         if shift {
-            self.focus_window(id, cx);
-            self.on_shortcut(Shortcut::NewTerminal, cx);
+            self.focus_window(id);
+            self.on_shortcut(Shortcut::NewTerminal);
         } else {
-            self.new_tab_in(id, None, cx);
+            self.new_tab_in(id, None);
         }
     }
 
     /// Moves a tab into the window holding `target`, in front, sharing its frame.
-    fn move_tab_to_window(&mut self, id: &str, target: &str, cx: &mut Context<Self>) {
+    fn move_tab_to_window(&mut self, id: &str, target: &str) {
         let group = self.group_id(target);
         if self.group_of(id) == group {
             return;
@@ -4946,11 +3805,11 @@ impl BrowserWindow {
         let mut chrome = self.chrome.get(target).cloned().unwrap_or_default();
         chrome.window = Some(group);
         self.chrome.insert(id.to_string(), chrome);
-        self.focus_window(id, cx);
+        self.focus_window(id);
     }
 
     /// Pulls a tab out of its window into one of its own, under the pointer.
-    pub(crate) fn detach_tab(&mut self, id: &str, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    pub(crate) fn detach_tab(&mut self, id: &str, at: Point) {
         if self.group_len(id) < 2 {
             return;
         }
@@ -4979,7 +3838,7 @@ impl BrowserWindow {
         if !self.reduce_motion {
             self.opened.insert(id.to_string(), Instant::now());
         }
-        self.focus_window(id, cx);
+        self.focus_window(id);
     }
 
     /// The window being carried to another space and where it is drawn, in window coordinates:
@@ -5004,52 +3863,12 @@ impl BrowserWindow {
         Some((gesture.tab_id.clone(), shrink_toward(full, gesture.pointer, 1.0 + (small - 1.0) * p)))
     }
 
-    /// A stand-in for the carried window: its page is hidden while it is too small to read.
-    fn carried_view(&self, tabs: &[browser_core::Tab], cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let (id, frame) = self.carried()?;
-        let paint = paint(cx);
-        let group = self.group_id(&id);
-        let members = tabs.iter().filter(|tab| self.group_of(&tab.id) == group).collect::<Vec<_>>();
-        let title = (self.title_h() as f32).min(frame.h * 0.2);
-        Some(
-            div()
-                .absolute()
-                .left(px(frame.x))
-                .top(px(frame.y))
-                .w(px(frame.w))
-                .h(px(frame.h))
-                .rounded(px(WINDOW_RADIUS as f32))
-                .border_1()
-                .border_color(self.profile_accent(&id, paint))
-                .bg(paint.secondary)
-                .overflow_hidden()
-                .child(measure_overlay(WINDOW_RADIUS, cx))
-                .child(
-                    v_stack()
-                        .size_full()
-                        .child(div().h(px(title)).flex_none().bg(paint.surface).border_b_1().border_color(paint.border))
-                        .child(div().flex_1().flex().items_center().justify_center().child(favicon_stack(&members, paint.secondary, cx))),
-                ),
-        )
-    }
-
     /// How far `id` is still drawn from its slot while it slides into place.
-    fn slide_offset(&self, id: &str) -> gpui::Point<Pixels> {
-        self.slides.get(id).map_or_else(gpui::Point::default, |(from, at)| {
+    fn slide_offset(&self, id: &str) -> Point {
+        self.slides.get(id).map_or_else(Point::default, |(from, at)| {
             let left = 1.0 - ease(at.elapsed().as_secs_f32() / SLIDE_ANIM.as_secs_f32());
-            gpui::point(from.x * left, from.y * left)
+            point(from.x * left, from.y * left)
         })
-    }
-
-    /// Records where `id` is laid out this frame, without its slide offset.
-    fn measure_slot(&self, id: &str, cx: &mut Context<Self>) -> impl IntoElement {
-        let (watch, id, offset) = (cx.entity(), id.to_string(), self.slide_offset(id));
-        canvas(
-            move |bounds, _, cx| watch.update(cx, |view, _| { view.slots.insert(id, gpui::Bounds { origin: bounds.origin - offset, size: bounds.size }); }),
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full()
     }
 
     /// Slides a row's items from where they are drawn in `before` to their places in `after`, laid out `gap` apart.
@@ -5058,7 +3877,7 @@ impl BrowserWindow {
         if self.reduce_motion {
             return;
         }
-        let along = |p: gpui::Point<Pixels>| if vertical { p.y } else { p.x };
+        let along = |p: Point| if vertical { p.y } else { p.x };
         let start = before.iter().filter_map(|id| self.slots.get(id)).map(|slot| along(slot.origin)).reduce(|a, b| if b < a { b } else { a });
         let (Some(start), Some(size)) = (start, self.reorder.as_ref().map(|state| state.size)) else {
             return;
@@ -5066,19 +3885,19 @@ impl BrowserWindow {
         // A dragged item new to the row has no slot here yet, but its size is known.
         let slot_of = |id: &String| self.slots.get(id).copied().filter(|_| before.contains(id));
         let span = |id: &String| slot_of(id).map_or(size, |slot| slot.size);
-        let length = |ids: &[String]| ids.iter().map(|id| if vertical { span(id).height } else { span(id).width } + px(gap)).fold(px(0.), |a, b| a + b);
+        let length = |ids: &[String]| ids.iter().map(|id| if vertical { span(id).height } else { span(id).width } + (gap)).fold(0., |a, b| a + b);
         // Tab rows sit centred in their title bar, so one that grows or shrinks moves its start by half the change.
         let mut next = if vertical { start } else { start - (length(after) - length(before)) / 2. };
         let now = Instant::now();
         for id in after {
             let slot = slot_of(id);
             let target = match slot {
-                Some(slot) if vertical => gpui::point(slot.origin.x, next),
-                Some(slot) => gpui::point(next, slot.origin.y),
-                None => gpui::Point::default(),
+                Some(slot) if vertical => point(slot.origin.x, next),
+                Some(slot) => point(next, slot.origin.y),
+                None => Point::default(),
             };
             let span = span(id);
-            next += if vertical { span.height } else { span.width } + px(gap);
+            next += if vertical { span.height } else { span.width } + (gap);
             match slot {
                 Some(slot) => {
                     let from = slot.origin + self.slide_offset(id);
@@ -5092,8 +3911,8 @@ impl BrowserWindow {
     }
 
     /// Whether `id` is lifted out of its row by a drag, leaving its gap behind.
-    fn picked(&self, id: &str, cx: &Context<Self>) -> bool {
-        cx.has_active_drag() && self.reorder.as_ref().is_some_and(|state| state.id == id)
+    fn picked(&self, id: &str) -> bool {
+        self.tab_drag.is_some() && self.reorder.as_ref().is_some_and(|state| state.id == id)
     }
 
     /// Tab rows of the windows on show, back to front, each in its tab order.
@@ -5117,14 +3936,15 @@ impl BrowserWindow {
     /// Opens a gap under the dragged `id` in whichever of `rows` it is over (the front one wins),
     /// sliding that row's items aside and closing the gap in the row it left.
     /// `origin` is where the dragged item's top-left is drawn; its centre decides the gap.
-    fn preview_drag(&mut self, id: &str, origin: gpui::Point<Pixels>, rows: Vec<(String, Vec<String>)>, vertical: bool, gap: f32) {
+    fn preview_drag(&mut self, id: &str, origin: Point, rows: Vec<(String, Vec<String>)>, vertical: bool, gap: f32) {
         let old = self.reorder.take().filter(|state| state.id == id);
         let Some(size) = old.as_ref().map(|state| state.size).or_else(|| self.slots.get(id).map(|slot| slot.size)) else {
             return;
         };
-        let along = |p: gpui::Point<Pixels>| if vertical { p.y } else { p.x };
-        let across = |p: gpui::Point<Pixels>| if vertical { p.x } else { p.y };
-        let probe = origin + gpui::point(size.width / 2., size.height / 2.);
+        let along = |p: Point| if vertical { p.y } else { p.x };
+        let across = |p: Point| if vertical { p.x } else { p.y };
+        // The centre of the pill drawn under the pointer, which is narrower than a wide slot.
+        let probe = origin + point(frames::drag_pill_w(f64::from(size.width)) as f32 / 2., size.height / 2.);
         let (length, depth) = if vertical { (size.height, size.width) } else { (size.width, size.height) };
         let mut target = None;
         for (key, ids) in &rows {
@@ -5168,33 +3988,35 @@ impl BrowserWindow {
     }
 
     /// Safari compact: a click selects a tab, a click on the selected one edits its address.
-    fn click_tab(&mut self, id: &str, cx: &mut Context<Self>) {
-        let edit = self.is_front(id) && self.active_tab_id().as_deref() == Some(id);
-        self.focus_window(id, cx);
+    fn click_tab(&mut self, id: &str) {
+        // The shown tab is the address field, focused window or not, as clicking Safari's field always edits it.
+        let edit = self.is_front(id);
+        self.focus_window(id);
         if edit {
             self.focus_address = true;
+            self.edit_in_strip = true;
         }
-        cx.notify();
+        self.notify();
     }
 
     /// A tab dropped on a window lands where the drag showed it in that window's tabs.
-    fn drop_tab_on(&mut self, id: &str, target: &str, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
+    fn drop_tab_on(&mut self, id: &str, target: &str, at: Point) {
         let group = self.group_id(target);
         let own = self.group_of(id) == group;
         if own && self.tab_press.take().is_some_and(|press| (at - press).magnitude() < TAP_SLOP) {
             self.reorder = None;
-            self.click_tab(id, cx);
+            self.click_tab(id);
             return;
         }
         let order = self.dropped_order(id, &group);
         self.reorder = None;
         // Only the tab row takes a tab in; dropped on the window's body it becomes a window of its own.
         if order.is_none() && self.group_len(id) > 1 {
-            self.detach_tab(id, at, cx);
+            self.detach_tab(id, at);
             return;
         }
         if !own && order.is_some() {
-            self.move_tab_to_window(id, target, cx);
+            self.move_tab_to_window(id, target);
         }
         if let Some(order) = &order {
             self.move_into_gap(id, order);
@@ -5203,7 +4025,7 @@ impl BrowserWindow {
         if order.is_some() || own {
             self.land(id, at - self.tab_grab.get());
         }
-        cx.notify();
+        self.notify();
     }
 
     /// Moves `id` to its place in `order`, a window's row as dropped.
@@ -5224,27 +4046,27 @@ impl BrowserWindow {
 
     /// Opens a gap in the tab row under a link dragged from a page, as for a dragged tab.
     fn preview_link(&mut self, at: (f64, f64)) {
-        let size = gpui::size(px(120.), px(self.pill_h()));
+        let size = size(120., self.pill_h());
         if self.reorder.as_ref().is_none_or(|state| state.id != LINK_DROP) {
-            self.reorder = Some(Reorder { id: LINK_DROP.into(), size, at: gpui::Point::default(), row: None, order: Vec::new() });
+            self.reorder = Some(Reorder { id: LINK_DROP.into(), size, at: Point::default(), row: None, order: Vec::new() });
         }
-        let origin = gpui::point(px(at.0 as f32), px(at.1 as f32)) - gpui::point(size.width / 2., size.height / 2.);
+        let origin = point(at.0 as f32, at.1 as f32) - point(size.width / 2., size.height / 2.);
         let rows = self.tab_rows();
         self.preview_drag(LINK_DROP, origin, rows, false, 2.0);
     }
 
     /// A link dropped into a tab row's gap opens there as a new tab of that window.
-    fn drop_link(&mut self, url: &str, at: (f64, f64), cx: &mut Context<Self>) {
+    fn drop_link(&mut self, url: &str, at: (f64, f64)) {
         self.preview_link(at);
         let dropped = self.reorder.take().and_then(|state| state.row.map(|_| state.order));
-        cx.notify();
+        self.notify();
         let Some(mut order) = dropped else {
             return;
         };
         let Some(member) = order.iter().find(|id| *id != LINK_DROP).cloned() else {
             return;
         };
-        self.new_tab_in(&member, Some(url), cx);
+        self.new_tab_in(&member, Some(url));
         let Some(new) = self.active_tab_id() else {
             return;
         };
@@ -5257,82 +4079,22 @@ impl BrowserWindow {
     }
 
     /// Glides a dropped item from where its drag preview was into its slot; the others already sit in theirs.
-    fn land(&mut self, id: &str, from: gpui::Point<Pixels>) {
-        if let Some(slot) = self.slots.get(id).filter(|_| !self.reduce_motion) {
-            self.slides.insert(id.to_string(), (from - slot.origin, Instant::now()));
+    fn land(&mut self, id: &str, from: Point) {
+        if !self.reduce_motion {
+            let width = frames::drag_pill_w(self.slots.get(id).map_or(160., |slot| f64::from(slot.size.width)));
+            self.tab_landing = Some((id.to_string(), from, width, Instant::now()));
         }
     }
 
-    /// A profile dropped on the rail lands where the drag showed it.
-    fn drop_profile(&mut self, id: &str, at: gpui::Point<Pixels>, cx: &mut Context<Self>) {
-        if let Some(order) = self.dropped_order(id, RAIL_ROW) {
-            let index = order.iter().position(|other| other == id).unwrap_or(0);
-            self.with_model(|model| { let _ = model.move_profile(id, index); });
-        }
-        self.reorder = None;
-        self.land(id, at - self.rail_grab.get());
-        cx.notify();
-    }
-
-    /// The tab pill following the pointer while it is dragged.
-    fn tab_drag_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
-        let (tab, at) = self.tab_drag.as_ref()?;
-        let paint = paint(cx);
-        let at = *at - self.tab_grab.get();
-        let width = self.reorder.as_ref().map_or(px(160.), |state| state.size.width);
-        Some(
-            h_stack()
-                .absolute()
-                .left(at.x)
-                .top(at.y)
-                .h(px(self.pill_h()))
-                .w(width)
-                .px(px(8.))
-                .gap(px(6.))
-                .items_center()
-                .rounded(px(8.))
-                .bg(paint.secondary)
-                .border_1()
-                .border_color(paint.accent)
-                .text_size(paint.text(12.))
-                .text_color(paint.fg)
-                .child(measure_overlay(8.0, cx))
-                .child(favicon(tab, false, cx))
-                .child(div().min_w(px(0.)).truncate().child(tab_label(&tab.title, &tab.url))),
-        )
-    }
-
-    /// A speaker after the title while the tab plays sound or is muted; clicking it toggles mute.
-    fn audio_button(&self, tab: &browser_core::Tab, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
-        let muted = self.engine.is_muted(&tab.id);
-        if !muted && !self.playing.contains(&tab.id) {
-            return None;
-        }
-        let paint = paint(cx);
-        let id = tab.id.clone();
-        let icon = if muted { Icons::speaker_off() } else { Icons::speaker_loud() };
-        Some(
-            div()
-                .id(SharedString::from(format!("ctab-audio-{id}")))
-                .flex_none()
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .hover(|style| style.bg(paint.border))
-                .child(icon.size(px(12.)).text_color(paint.fg))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    let mute = !this.engine.is_muted(&id);
-                    this.engine.set_muted(&id, mute);
-                    cx.notify();
-                })),
-        )
+    /// The landing tab and how far along its glide is, while it glides.
+    pub(crate) fn landing(&self) -> Option<(&str, Point, f64, f32)> {
+        let (id, from, width, at) = self.tab_landing.as_ref()?;
+        let t = at.elapsed().as_secs_f32() / SLIDE_ANIM.as_secs_f32();
+        (t < 1.).then(|| (id.as_str(), *from, *width, ease(t)))
     }
 
     /// The window a tab belongs to; a tab never added to another window is its own.
-    fn group_id(&self, id: &str) -> String {
+    pub(crate) fn group_id(&self, id: &str) -> String {
         self.group_of(id).to_string()
     }
 
@@ -5370,31 +4132,16 @@ impl BrowserWindow {
         }
     }
 
-    fn dock_progress(&self) -> f32 {
-        self.dock.progress()
-    }
-
-    fn set_dock(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        self.dock_hovered = hovered;
-        self.update_dock(cx);
-    }
-
-    fn update_dock(&mut self, cx: &mut Context<Self>) {
-        // A window dragged to the top edge passes over the dock; it should not pop open.
-        let open = self.dock_hovered && self.gesture.is_none();
-        if self.dock.set(open, self.anim(DOCK_ANIM)) {
-            cx.notify();
-        }
-    }
-
     fn animating(&self) -> bool {
-        self.dock.running()
-            || self.find.running()
-            || self.toast.1.elapsed() < TOAST_IN
+        self.toast.1.elapsed() < TOAST_IN
             || self.toast_fading()
             || self.load_moving()
             || !self.opened.is_empty()
+            || !self.shelving.is_empty()
+            || self.shelf_pop.running()
+            || self.shelf_gone.is_some()
             || !self.slides.is_empty()
+            || self.tab_landing.is_some()
             || self.lift.running()
             || self.landing.is_some()
     }
@@ -5412,128 +4159,121 @@ impl BrowserWindow {
     }
 
 
-    fn find_bar(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let paint = paint(cx);
-        let typed = !self.find_input.read(cx).content().is_empty();
+    /// Shows the find bar at the top right of its page while it is open there, or updates it; closes it otherwise.
+    fn sync_find(&mut self) {
+        use crate::native::{text, Ink, Node, Weight, FIND_QUERY};
+        let Some(page) = self.find_anchor.clone().filter(|_| self.find_here()) else {
+            return self.engine.close_find();
+        };
         let tally = match self.find_count {
+            _ if self.typed(FIND_QUERY).is_empty() => String::new(),
             Some(0) => "No matches".to_string(),
             Some(count) => format!("{} of {count}", self.find_index.min(count)),
             None => String::new(),
         };
-        let found = self.find_count.is_some_and(|count| count > 0);
-        let step = |id: &'static str, icon: gpui::Svg, backwards: bool| {
-            icon_button(id, icon)
-                .box_size(rems(1.25))
-                .icon_size(rems(0.75))
-                .disabled(!found)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.find_step(backwards, cx)))
+        let mut pop = crate::native::Pop::find();
+        let previous = pop.act(|this| this.find_step(true));
+        let next = pop.act(|this| this.find_step(false));
+        let close = pop.act(|this| this.close_find());
+        let content = Node::Column {
+            gap: 0.,
+            pad: (10., 4.),
+            children: vec![Node::Row {
+                gap: 4.,
+                children: vec![
+                    Node::Search { field: FIND_QUERY, value: crate::native::Initial(self.typed(FIND_QUERY)), placeholder: "Find in page".into(), size: 13. },
+                    text(tally, 11., Weight::Regular, Ink::Secondary),
+                    Node::Tool { symbol: "chevron.up", tip: "Previous match", action: previous, on: false },
+                    Node::Tool { symbol: "chevron.down", tip: "Next match", action: next, on: false },
+                    Node::Tool { symbol: "xmark", tip: "Close", action: close, on: false },
+                ],
+            }],
         };
-        h_stack()
-            .h(px(FIND_H as f32))
-            .items_center()
-            .justify_end()
-            .gap(px(2.))
-            .px(px(8.))
-            .bg(paint.surface)
-            .border_b_1()
-            .border_color(paint.border)
-            .child(
-                div().w(px(260.)).child(
-                    text_field(&self.find_input, cx)
-                        .placeholder("Find in page")
-                        .full_width(true)
-                        .when(typed, |field| field.suffix(Adornment::element(div().text_size(paint.text(11.)).text_color(paint.muted).child(tally)))),
-                ),
-            )
-            .child(div().w(px(4.)))
-            .child(step("find-prev", Icons::chevron_up(), true))
-            .child(step("find-next", Icons::chevron_down(), false))
-            .child(icon_button("find-close", Icons::cross_2()).box_size(rems(1.25)).icon_size(rems(0.75)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.close_find();
-                cx.notify();
-            })))
+        const WIDTH: f64 = 340.;
+        self.engine.show_find((page.x + page.width - WIDTH - 10., page.y + 10.), WIDTH, &content);
+        if std::mem::take(&mut self.focus_find) {
+            self.engine.focus_find();
+        }
+        self.find_actions = pop.actions;
+    }
+
+    /// A key from the find bar's field: Return finds the next match, ⇧Return the previous, Esc closes it.
+    fn find_key(&mut self, key: &str) {
+        match key {
+            "enter" => self.find_step(false),
+            "shift-enter" => self.find_step(true),
+            "escape" => {
+                self.close_find();
+                self.focus_active_content();
+            }
+            _ => {}
+        }
+        self.notify();
     }
 
     /// "site wants to use your camera" with Allow / Don't Allow, floating at the top of the window while WebKit waits.
-    fn permission_prompt(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let Some((request, origin, kind)) = self.permission.clone() else {
-            return div();
-        };
-        let paint = paint(cx);
+    /// A page asking for the camera or microphone.
+    fn permission_sheet(&self, pop: &mut crate::native::Pop) -> Option<(String, crate::native::Node)> {
+        use crate::native::{button, sheet, Key, Style};
+        let (request, origin, kind) = self.permission.clone()?;
         let what = match kind.as_str() {
             "microphone" => "your microphone",
             "camera-microphone" => "your camera and microphone",
             _ => "your camera",
         };
         let host = origin.split("://").nth(1).unwrap_or(&origin).to_string();
-        let answer = move |allow: bool| {
+        let mut answer = |allow: bool, remember: bool| {
             let (origin, kind) = (origin.clone(), kind.clone());
-            move |this: &mut Self, cx: &mut Context<Self>| {
-                let _ = this.model.lock().set_permission(&origin, &kind, if allow { "allow" } else { "deny" });
-                this.sync_permissions();
+            pop.act(move |this| {
+                if remember {
+                    let _ = this.model.lock().set_permission(&origin, &kind, if allow { "allow" } else { "deny" });
+                    this.sync_permissions();
+                }
                 this.engine.answer_permission(request, allow);
                 this.permission = None;
-                cx.notify();
-            }
+            })
         };
-        div().absolute().top(px(self.titlebar_h() + 10.)).left_0().right_0().flex().justify_center().child(
-            v_stack()
-                .relative()
-                .w(px(340.))
-                .p(px(14.))
-                .gap(px(10.))
-                .rounded(px(10.))
-                .bg(paint.surface)
-                .border_1()
-                .border_color(paint.border)
-                .shadow_md()
-                .text_size(paint.text(13.))
-                .occlude()
-                .child(measure_overlay(10., cx))
-                .child(format!("{host} wants to use {what}."))
-                .child(
-                    h_stack()
-                        .gap(px(8.))
-                        .justify_end()
-                        .child(action_button("deny-permission", "Don't Allow", Kind::Secondary, true, cx, answer(false)))
-                        .child(action_button("allow-permission", "Allow", Kind::Primary, true, cx, answer(true))),
-                ),
-        )
+        // Esc refuses only this request; "Don't Allow" is remembered, as Allow is.
+        let (dismiss, deny, allow) = (answer(false, false), answer(false, true), answer(true, true));
+        let content = sheet(
+            format!("{host} wants to use {what}."),
+            Vec::new(),
+            vec![button("Not Now", dismiss, Style::Plain, Key::Escape), button("Don't Allow", deny, Style::Plain, Key::None), button("Allow", allow, Style::Primary, Key::Return)],
+        );
+        Some((format!("permission:{request}"), content))
     }
 
     /// Brings the first waiting dialog's page to the front, with the prompt's preset text and the keys.
-    fn raise_dialog(&mut self, cx: &mut Context<Self>) {
+    fn raise_dialog(&mut self) {
         let Some(dialog) = self.dialogs.first() else {
             return;
         };
         let (tab_id, default) = (dialog.tab_id.clone(), dialog.default.clone());
-        self.dialog_input.update(cx, |input, cx| input.set_content_silent(default, cx));
-        self.focus_window(&tab_id, cx);
-        self.focus_dialog = true;
+        self.popover_texts.insert(crate::native::DIALOG_INPUT, default);
+        self.focus_window(&tab_id);
     }
 
     /// Answers dialog `request` if it is the one showing: a key and a click can both land on the same one.
-    fn answer_dialog(&mut self, request: u64, ok: bool, cx: &mut Context<Self>) {
+    fn answer_dialog(&mut self, request: u64, ok: bool) {
         if self.dialogs.first().map(|dialog| dialog.request) != Some(request) {
             return;
         }
         self.dialogs.remove(0);
-        let text = self.dialog_input.read(cx).content().to_string();
+        let text = self.typed(crate::native::DIALOG_INPUT);
         self.engine.answer_dialog(request, ok, &text);
         if self.dialogs.is_empty() {
             self.focus_active_content();
         } else {
-            self.raise_dialog(cx);
+            self.raise_dialog();
         }
-        cx.notify();
+        self.notify();
     }
 
     /// The page dialog in front, floating at the top of the window while the page waits.
-    fn dialog_card(&self, cx: &mut Context<Self>) -> gpui::Div {
-        let Some(dialog) = self.dialogs.first() else {
-            return div();
-        };
-        let paint = paint(cx);
+    /// The page dialog in front, while the page waits.
+    fn dialog_sheet(&self, pop: &mut crate::native::Pop) -> Option<(String, crate::native::Node)> {
+        use crate::native::{button, field, para, sheet, Key, Node, Style, DIALOG_INPUT};
+        let dialog = self.dialogs.first()?;
         let request = dialog.request;
         let host = dialog.origin.split("://").nth(1).filter(|host| !host.is_empty()).unwrap_or("This page");
         // Browsers stopped showing a page's own beforeunload text, since pages used it to scare people into staying.
@@ -5543,52 +4283,23 @@ impl BrowserWindow {
             DialogKind::Confirm | DialogKind::Prompt => (format!("{host} says"), dialog.message.clone(), Some("Cancel"), "OK"),
             DialogKind::OpenApp => (format!("Open \u{201c}{}\u{201d}?", dialog.message), format!("{host} wants to open this app."), Some("Cancel"), "Open"),
         };
-        let answer = move |ok: bool| move |this: &mut Self, cx: &mut Context<Self>| this.answer_dialog(request, ok, cx);
-        div().absolute().top(px(self.titlebar_h() + 10.)).left_0().right_0().flex().justify_center().child(
-            v_stack()
-                .relative()
-                .w(px(400.))
-                .p(px(14.))
-                .gap(px(10.))
-                .rounded(px(10.))
-                .bg(paint.surface)
-                .border_1()
-                .border_color(paint.border)
-                .shadow_md()
-                .text_size(paint.text(13.))
-                .occlude()
-                .track_focus(&self.dialog_focus)
-                // The prompt's input binds Enter and Escape to its own actions, which run before key-down listeners.
-                .capture_action(cx.listener(move |this, _: &bindings::Enter, _, cx| this.answer_dialog(request, true, cx)))
-                .capture_action(cx.listener(move |this, _: &bindings::Escape, _, cx| this.answer_dialog(request, false, cx)))
-                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| match event.keystroke.key.as_str() {
-                    "enter" => this.answer_dialog(request, true, cx),
-                    "escape" => this.answer_dialog(request, false, cx),
-                    _ => {}
-                }))
-                .child(measure_overlay(10., cx))
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                .when(!message.is_empty(), |card| card.child(div().id("dialog-message").max_h(px(320.)).overflow_y_scroll().child(message)))
-                .when(dialog.kind == DialogKind::Prompt, |card| {
-                    card.child(text_field(&self.dialog_input, cx).full_width(true))
-                })
-                .child(
-                    h_stack()
-                        .gap(px(8.))
-                        .justify_end()
-                        .children(cancel.map(|label| action_button("dialog-cancel", label, Kind::Secondary, true, cx, answer(false))))
-                        .child(action_button("dialog-ok", ok, Kind::Primary, true, cx, answer(true))),
-                ),
-        )
+        let confirm = pop.act(move |this| this.answer_dialog(request, true));
+        let mut body = Vec::new();
+        if !message.is_empty() {
+            body.push(Node::Scroll { max: 320., child: Box::new(para(message, 13., crate::native::Ink::Primary)) });
+        }
+        if dialog.kind == DialogKind::Prompt {
+            body.push(field(DIALOG_INPUT, dialog.default.clone(), "", confirm));
+        }
+        let mut buttons = Vec::new();
+        if let Some(label) = cancel {
+            buttons.push(button(label, pop.act(move |this| this.answer_dialog(request, false)), Style::Plain, Key::Escape));
+        }
+        // An alert has no Cancel, so Esc dismisses it like OK; otherwise Return is OK.
+        buttons.push(button(ok, confirm, Style::Primary, if cancel.is_some() { Key::Return } else { Key::Escape }));
+        Some((format!("dialog:{request}"), sheet(title, body, buttons)))
     }
 
-    fn section_label(&self, label: &'static str, paint: Paint) -> gpui::Div {
-        div()
-            .mt(px(4.))
-            .text_size(paint.text(12.))
-            .text_color(paint.muted)
-            .child(label)
-    }
 
 }
 
@@ -5611,8 +4322,8 @@ struct Frame {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct TabChrome {
-    minimized: bool,
+pub(crate) struct TabChrome {
+    pub(crate) minimized: bool,
     maximized: bool,
     frame: Option<Frame>,
     /// Snapped to half or a quarter of the stage; `frame` follows the stage size.
@@ -5726,12 +4437,13 @@ impl Snap {
 /// Pointer distance from a stage edge that arms a snap.
 const SNAP_EDGE: f32 = 14.0;
 /// How far a pressed tab pill may wobble and still count as a click rather than a drag.
-const TAP_SLOP: f64 = 6.0;
+const TAP_SLOP: f32 = 6.0;
 /// How far past the app window's edge a dragged window must be released to tear off, so snaps near the edge stay snaps.
 const TEAR_OFF_MARGIN: f32 = 48.0;
 /// On a side edge, this close to the top or bottom snaps to a quarter.
 const SNAP_CORNER: f32 = 72.0;
-const SNAP_INSET: f32 = 8.0;
+/// The gap between windows, and between them and the stage's edges.
+const SNAP_INSET: f32 = 6.0;
 /// Window edges within this distance stick to the stage or a neighbour.
 const MAGNET: f32 = 12.0;
 const RESTORE_DRAG: f32 = 6.0;
@@ -5856,19 +4568,15 @@ fn magnet(frame: Frame, edges: Edges, others: &[Frame], sw: f32, sh: f32) -> Fra
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The save-password offer's popover key, apart from `Popover`'s.
+const SAVE_PASSWORD_KEY: u64 = 1000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Popover {
     Downloads,
     Extensions,
     History,
     Bookmarks,
-}
-
-/// What a click on `popover`'s button leaves open. Its press landed outside the popover and so
-/// already closed it (`dismissed` there); that click must not reopen it.
-fn toggled(open: Option<Popover>, dismissed: Option<(Popover, gpui::Point<Pixels>)>, popover: Popover, press: Option<gpui::Point<Pixels>>) -> Option<Popover> {
-    let just_closed = dismissed.is_some_and(|(kind, at)| kind == popover && Some(at) == press);
-    (open != Some(popover) && !just_closed).then_some(popover)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -5897,18 +4605,6 @@ impl Edges {
     }
     fn bottom() -> Self {
         Self { left: false, right: false, top: false, bottom: true }
-    }
-    fn top_left() -> Self {
-        Self { left: true, right: false, top: true, bottom: false }
-    }
-    fn top_right() -> Self {
-        Self { left: false, right: true, top: true, bottom: false }
-    }
-    fn bottom_left() -> Self {
-        Self { left: true, right: false, top: false, bottom: true }
-    }
-    fn bottom_right() -> Self {
-        Self { left: false, right: true, top: false, bottom: true }
     }
 }
 
@@ -5947,42 +4643,24 @@ fn grip_edges(x: f32, y: f32, w: f32, h: f32) -> Option<Edges> {
     None
 }
 
-fn resize_cursor(edges: Edges) -> CursorStyle {
-    match (edges.left, edges.right, edges.top, edges.bottom) {
-        // ↖↘ for the top-left and bottom-right corners; ↗↙ for the other pair.
-        (true, _, true, _) | (_, true, _, true) => CursorStyle::ResizeUpLeftDownRight,
-        (_, true, true, _) | (true, _, _, true) => CursorStyle::ResizeUpRightDownLeft,
-        (true, _, _, _) | (_, true, _, _) => CursorStyle::ResizeLeftRight,
-        _ => CursorStyle::ResizeUpDown,
-    }
-}
-
 const TITLEBAR_H: f32 = 30.0;
-const DOCK_ANIM: Duration = Duration::from_millis(260);
 const LIFT_ANIM: Duration = Duration::from_millis(220);
 const LAND_ANIM: Duration = Duration::from_millis(280);
 /// Width a window shrinks to while carried over the spaces bar.
 const LIFT_W: f32 = 140.0;
-const PANEL_ANIM: Duration = Duration::from_millis(180);
 const WINDOW_ANIM: Duration = Duration::from_millis(170);
+/// A window's flight into the shelf (the engine's, a touch longer so it lands before the window hides) or out of it.
+const SHELF_ANIM: Duration = Duration::from_millis(240);
 const SLIDE_ANIM: Duration = Duration::from_millis(220);
 const WINDOW_FROM_SCALE: f32 = 0.94;
 /// How often each window polls the engine, model and terminals.
 const TICK: Duration = Duration::from_millis(250);
+/// How long the stage keeps its size before window layouts are saved.
+const STAGE_SETTLE: Duration = Duration::from_millis(300);
 const TOAST_IN: Duration = Duration::from_millis(180);
 const TOAST_LIFE: Duration = Duration::from_millis(2800);
 const LOAD_FADE: Duration = Duration::from_millis(300);
 const ZOOM_LEVELS: [f64; 13] = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
-const DOCK_REST_W: f32 = 56.0;
-/// At rest the pill sits in the inset gap above top-snapped windows (2px + 5px < SNAP_INSET).
-const DOCK_REST_H: f32 = 5.0;
-const DOCK_OPEN_H: f32 = 44.0;
-const DOCK_GAP: f32 = 4.0;
-const DOCK_PAD: f32 = 6.0;
-/// Width of a window tile in the open dock (fits a three-icon stack), and of its new-window tile.
-const DOCK_ITEM_W: f32 = 54.0;
-const DOCK_NEW_W: f32 = 32.0;
-const DOCK_TILE_H: f32 = 32.0;
 
 /// The frame shrunk to `scale` around its centre.
 fn scaled(frame: Frame, scale: f32) -> Frame {
@@ -6014,16 +4692,6 @@ fn ease(t: f32) -> f32 {
 }
 
 /// Empty title bar space that drags the app window and zooms it on double click.
-fn drag_area() -> gpui::Div {
-    div().h_full().on_mouse_down(MouseButton::Left, |event: &MouseDownEvent, window, _| {
-        if event.click_count == 2 {
-            window.titlebar_double_click();
-        } else {
-            window.start_window_move();
-        }
-    })
-}
-
 /// Whether `id` sits above every other tab in `order` (back to front) that `same` puts in its group.
 fn raised_last(order: &[String], id: &str, same: impl Fn(&str) -> bool) -> bool {
     let later = match order.iter().position(|other| other == id) {
@@ -6033,34 +4701,7 @@ fn raised_last(order: &[String], id: &str, same: impl Fn(&str) -> bool) -> bool 
     !later.iter().any(|other| other != id && same(other))
 }
 
-/// Width of `favicon_stack` for `count` tabs.
-fn stack_w(count: usize) -> f32 {
-    20.0 + 12.0 * (count.clamp(1, 3) - 1) as f32
-}
-
-/// Up to three round favicons overlapping left to right, ringed in `ring` so each reads against the next.
-fn favicon_stack(tabs: &[&browser_core::Tab], ring: gpui::Hsla, cx: &gpui::App) -> gpui::Div {
-    let mut row = div().relative().flex_none().w(px(stack_w(tabs.len()))).h(px(20.));
-    for (index, tab) in tabs.iter().take(3).enumerate() {
-        row = row.child(
-            div()
-                .absolute()
-                .top_0()
-                .left(px(12. * index as f32))
-                .size(px(20.))
-                .rounded_full()
-                .border_2()
-                .border_color(ring)
-                .bg(ring)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(favicon(tab, true, cx)),
-        );
-    }
-    row
-}
-const WINDOW_RADIUS: f64 = 10.0;
+const WINDOW_RADIUS: f64 = 16.0;
 /// Page URL and its icon URL, newline separated.
 const FAVICON_JS: &str = r#"(() => { const l = document.querySelector('link[rel~="icon" i], link[rel="apple-touch-icon"]'); return location.href + "\n" + (l ? l.href : location.origin + "/favicon.ico"); })()"#;
 
@@ -6070,12 +4711,9 @@ fn find_count_js(query: &str) -> String {
     let query = serde_json::to_string(&query.to_lowercase()).unwrap_or_default();
     format!("(() => {{ const q = {query}, t = (document.body?.innerText ?? '').toLowerCase(); let n = 0; for (let i = t.indexOf(q); i !== -1; i = t.indexOf(q, i + q.length)) n++; return n; }})()")
 }
-const TITLE_H: f64 = 26.0;
+const TITLE_H: f64 = 30.0;
 /// Window border beside and below the page; PAGE_RADIUS in the macOS engine is WINDOW_RADIUS minus this.
 const PAGE_INSET: f64 = 1.0;
-/// Must match PAGE_RADIUS in the macOS engine, which rounds the page's bottom corners.
-const PAGE_RADIUS: f64 = WINDOW_RADIUS - PAGE_INSET;
-const FIND_H: f64 = 32.0;
 
 /// Visible parts of each page, as disjoint rects: a page is hidden wherever a window in front of it sits.
 /// `stack` is back to front: (tab id, window shell, page rect). Pages never show outside `stage`.
@@ -6087,7 +4725,7 @@ fn visible_pages(
 ) -> (Vec<Hole>, Vec<Notch>) {
     let mut holes = Vec::new();
     let mut notches = Vec::new();
-    for (index, (id, _, full)) in stack.iter().enumerate() {
+    for (index, (id, own, full)) in stack.iter().enumerate() {
         let page = full;
         let x = page.x.max(stage.x);
         let y = page.y.max(stage.y);
@@ -6119,11 +4757,11 @@ fn visible_pages(
                 }
             }
         }
-        // The page's own bottom corners are rounded (PAGE_RADIUS in the engine), so the square hole
-        // would show nothing outside the curve; these wedges put the window border back there.
-        let (r, bottom) = (PAGE_RADIUS, full.y + full.height);
-        for (corner, center) in [((full.x, bottom), (full.x + r, bottom - r)), ((full.x + full.width, bottom), (full.x + full.width - r, bottom - r))] {
-            let square = LogicalRect { x: corner.0.min(center.0), y: center.1, width: r, height: r };
+        // The window's own corners are rounded (its native frame draws the curve), so where the hole reaches one
+        // these wedges keep the stage outside the curve.
+        let (r, x2, y2) = (WINDOW_RADIUS, own.x + own.width, own.y + own.height);
+        for (corner, center) in [((own.x, own.y), (own.x + r, own.y + r)), ((x2, own.y), (x2 - r, own.y + r)), ((own.x, y2), (own.x + r, y2 - r)), ((x2, y2), (x2 - r, y2 - r))] {
+            let square = LogicalRect { x: corner.0.min(center.0), y: corner.1.min(center.1), width: r, height: r };
             if contains(&page, &square) && !above.iter().any(|(_, shell, _)| overlaps(&square, shell)) {
                 notches.push((corner, center));
             }
@@ -6238,18 +4876,12 @@ fn mostly_off(frame: Frame, sw: f32, sh: f32) -> bool {
     visible_w < frame.w * 0.6 || visible_h < frame.h * 0.6 || frame.w > sw + 1.0 || frame.h > sh + 1.0
 }
 
-fn snap_preview(frame: Frame, cx: &mut Context<BrowserWindow>) -> gpui::Div {
-    let paint = paint(cx);
-    div()
-        .absolute()
-        .left(px(frame.x))
-        .top(px(frame.y))
-        .w(px(frame.w))
-        .h(px(frame.h))
-        .rounded(px(WINDOW_RADIUS as f32))
-        .border_2()
-        .border_color(paint.accent.opacity(0.7))
-        .bg(paint.accent.opacity(0.16))
+/// `frame` moved, and shrunk if it must be, to lie wholly on a `sw` × `sh` stage: a floating window the stage
+/// shrank under (the app window resized, or reopened smaller) comes back into view, as macOS does on a smaller screen.
+fn fit_on_stage(frame: Frame, sw: f32, sh: f32) -> Frame {
+    let w = frame.w.min(sw - SNAP_INSET * 2.0).max(1.0);
+    let h = frame.h.min(sh - SNAP_INSET * 2.0).max(1.0);
+    Frame { x: frame.x.clamp(0.0, sw - SNAP_INSET - w), y: frame.y.clamp(0.0, sh - SNAP_INSET - h), w, h }
 }
 
 fn keep_on_stage(frame: Frame, sw: f32, sh: f32) -> Frame {
@@ -6277,70 +4909,12 @@ pub(crate) fn site_host(url: &str) -> String {
     site_glyph(url).1
 }
 
-/// The site's icon once cached, otherwise a coloured initial; a terminal running a coding agent shows the agent.
-fn favicon(tab: &browser_core::Tab, round: bool, cx: &gpui::App) -> gpui::AnyElement {
-    match terminal::agent(&tab.id, cx).filter(|_| is_terminal(&tab.url)) {
-        Some(state) => agent_icon(&tab.id, state, 16., cx),
-        None => site_icon(&tab.url, 16., round),
-    }
-}
-
-/// The agent's logo with a status dot in the corner, coloured as herdr does; it pulses while the agent works or waits.
-fn agent_icon(tab_id: &str, state: terminal::AgentState, size: f32, cx: &gpui::App) -> gpui::AnyElement {
-    use gpui::{pulsating_between, Animation, AnimationExt};
-    use terminal::Status;
-    let agent = state.agent;
-    let tint = agent.color().map_or(paint(cx).fg, |color| gpui::rgb(color).into());
-    let logo = match agent.icon() {
-        Some(path) => gpui::svg().path(path).size(px(size)).text_color(tint).into_any_element(),
-        None => letter_tile(agent.name().chars().take(1).collect(), tint, size, (size / 4.).max(4.)),
-    };
-    let (color, pulse) = match state.status {
-        Status::Working => (gpui::rgb(0xF5A524).into(), Some(1200)),
-        Status::Blocked => (cx.theme().danger(), Some(600)),
-        Status::Done => (gpui::rgb(0x2DD4BF).into(), None),
-        Status::Idle => (gpui::rgb(0x22C55E).into(), None),
-    };
-    let dot = div().absolute().right(px(-2.)).bottom(px(-2.)).size(px(7.)).rounded_full().border_1().border_color(gpui::black().opacity(0.45)).bg(color);
-    let dot = match pulse {
-        Some(ms) => dot
-            .with_animation(
-                SharedString::from(format!("agent-dot-{tab_id}-{ms}")),
-                Animation::new(Duration::from_millis(ms)).repeat().with_easing(pulsating_between(0.35, 1.)),
-                |dot, delta| dot.opacity(delta),
-            )
-            .into_any_element(),
-        None => dot.into_any_element(),
-    };
-    div().relative().size(px(size)).flex_none().child(logo).child(dot).into_any_element()
-}
-
-pub(crate) fn site_icon(url: &str, size: f32, round: bool) -> gpui::AnyElement {
-    let (glyph, host) = site_glyph(url);
-    let radius = if round { size / 2. } else { (size / 4.).max(4.) };
+/// `site_icon` for a native popover.
+pub(crate) fn site_image(url: &str, size: f64) -> crate::native::Node {
+    let (letter, host) = site_glyph(url);
     let path = favicon_path(&host);
-    let tile = move || letter_tile(glyph.clone(), site_color(&host), size, radius);
-    if is_web(url) && path.exists() {
-        img(path).size(px(size)).flex_none().rounded(px(radius)).with_fallback(tile).into_any_element()
-    } else {
-        tile()
-    }
-}
-
-/// A white initial on a coloured square: the icon for a site without a favicon, or an agent without a logo.
-fn letter_tile(glyph: String, color: gpui::Hsla, size: f32, radius: f32) -> gpui::AnyElement {
-    div()
-        .size(px(size))
-        .flex_none()
-        .rounded(px(radius))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(color)
-        .text_color(gpui::rgb(0xFFFFFF))
-        .text_size(px((size * 0.55).max(10.)))
-        .child(glyph)
-        .into_any_element()
+    let path = (is_web(url) && path.exists()).then_some(path);
+    crate::native::Node::Image { path, letter, rgb: crate::native::rgb(site_color(&host)), size, radius: (size / 4.).max(4.) }
 }
 
 pub(crate) fn favicon_path(host: &str) -> std::path::PathBuf {
@@ -6348,8 +4922,35 @@ pub(crate) fn favicon_path(host: &str) -> std::path::PathBuf {
     app_support_dir().join("favicons").join(format!("icon-{name}"))
 }
 
-/// A new tab: drawn by GPUI as the new-tab page, its web view kept hidden until it navigates.
-fn is_blank(url: &str) -> bool {
+/// A new tab: shown as the native new-tab page, its web view kept hidden until it navigates.
+/// A store install's error in words a user can act on; the raw text stays for anything unexpected.
+fn install_error(error: &str) -> String {
+    if error.contains("returned nothing") {
+        "This extension isn't available from the Chrome Web Store. It may have been removed.".into()
+    } else if error.starts_with("download from the Chrome Web Store") {
+        "Couldn't reach the Chrome Web Store. Check your connection and try again.".into()
+    } else if error.contains("CRX") || error.contains("archive") {
+        "The Chrome Web Store sent a package NxBrowser can't open.".into()
+    } else {
+        format!("Couldn't install the extension: {error}")
+    }
+}
+
+/// Safari-style address completion: the site (scheme and host) of the first visited URL whose host, without
+/// `www.`, starts with `typed`. Only for a bare word like "githu"; anything with a space or path is meant as typed.
+fn host_completion<'a>(typed: &str, urls: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let typed = typed.trim().to_lowercase();
+    if typed.is_empty() || typed.contains([' ', '/', ':']) {
+        return None;
+    }
+    urls.into_iter().find_map(|url| {
+        let (scheme, rest) = url.split_once("://").filter(|(scheme, _)| *scheme == "https" || *scheme == "http")?;
+        let host = rest.split(['/', '?', '#']).next()?.to_lowercase();
+        (host.starts_with(&typed) || host.trim_start_matches("www.").starts_with(&typed)).then(|| format!("{scheme}://{host}/"))
+    })
+}
+
+pub(crate) fn is_blank(url: &str) -> bool {
     url.is_empty() || url == "about:blank" || url == "nxbrowser://home"
 }
 
@@ -6357,54 +4958,12 @@ fn is_web(url: &str) -> bool {
     url.starts_with("https://") || url.starts_with("http://")
 }
 
-pub(crate) fn site_color(host: &str) -> gpui::Hsla {
+pub(crate) fn site_color(host: &str) -> Color {
     let mut hash = 0u32;
     for byte in host.bytes() {
         hash = hash.wrapping_mul(31).wrapping_add(u32::from(byte));
     }
-    gpui::hsla((hash % 360) as f32 / 360.0, 0.62, 0.38, 1.)
-}
-
-/// Drag payload for moving a tab to another window, or out into one of its own.
-struct TabDrag(browser_core::Tab);
-
-/// Draws nothing: the window draws the dragged pill itself, so pages are cut out beneath it.
-struct TabDragPreview;
-
-impl Render for TabDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
-/// A tab's untruncated title on hover, cut out of the pages it overlaps.
-struct TabTip(SharedString, gpui::Entity<BrowserWindow>);
-
-impl Render for TabTip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let paint = paint(cx);
-        let watch = self.1.clone();
-        div().pl(px(8.)).pt(px(10.)).child(
-            div()
-                .relative()
-                .max_w(px(420.))
-                .py(px(4.))
-                .px(px(8.))
-                .rounded(px(6.))
-                .bg(paint.surface)
-                .border_1()
-                .border_color(paint.border)
-                .shadow_md()
-                .text_size(paint.text(12.))
-                .text_color(paint.fg)
-                .child(
-                    canvas(move |bounds, _, cx| watch.update(cx, |view, _| view.overlay_rects.push((logical(bounds), 6.0))), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
-                )
-                .child(self.0.clone()),
-        )
-    }
+    hsl(f64::from(hash % 360) / 360., 0.62, 0.38)
 }
 
 fn full_title(tab: &browser_core::Tab) -> String {
@@ -6414,33 +4973,15 @@ fn full_title(tab: &browser_core::Tab) -> String {
     }
 }
 
-/// Drag payload for a space chip; the space itself is in `BrowserWindow::space_drag`.
-struct SpaceDrag;
-
-struct SpaceDragPreview(SharedString, Paint);
-
-impl Render for SpaceDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().px(px(8.)).py(px(3.)).rounded(px(6.)).text_size(self.1.text(12.)).bg(self.1.secondary).text_color(self.1.fg).child(self.0.clone())
-    }
-}
-
 /// What a window torn off the main one brings: its space, the space's live pages and their window layout.
 pub(crate) struct Handoff {
     pub(crate) session: String,
-    tab_window: bool,
+    pub(crate) tab_window: bool,
     pub(crate) extensions: Extensions,
     pages: Vec<(String, LiveTab)>,
     chrome: HashMap<String, TabChrome>,
 }
 
-thread_local! {
-    /// The main window, its handle and its title bar (window coordinates), where torn-off windows are dropped to merge back.
-    static MAIN_BAR: std::cell::RefCell<Option<MainBar>> = const { std::cell::RefCell::new(None) };
-}
-
-type MainBar = (gpui::WeakEntity<BrowserWindow>, gpui::AnyWindowHandle, gpui::Bounds<Pixels>);
-type WindowAction = Box<dyn Fn(&mut BrowserWindow, &mut Context<BrowserWindow>)>;
 
 /// A torn-off window closing: it no longer reopens at launch, and with `delete` its space and tabs go too.
 fn forget_detached(model: &mut Model, id: &str, delete: bool) {
@@ -6453,29 +4994,19 @@ fn forget_detached(model: &mut Model, id: &str, delete: bool) {
     }
 }
 
-/// Whether `position` (window point) is past `TEAR_OFF_MARGIN` outside the window.
-fn torn_off(window: &Window, position: gpui::Point<Pixels>) -> bool {
-    let margin = px(TEAR_OFF_MARGIN);
-    let size = window.viewport_size();
-    let area = gpui::Bounds::new(gpui::point(-margin, -margin), gpui::size(size.width + margin * 2., size.height + margin * 2.));
-    !area.contains(&position)
-}
-
-/// Whether `at` (screen point) is over the main window's title bar.
-fn over_main_bar(at: gpui::Point<Pixels>, cx: &mut gpui::App) -> bool {
-    let Some((handle, bar)) = MAIN_BAR.with(|cell| cell.borrow().as_ref().map(|(_, handle, bar)| (*handle, *bar))) else {
+/// Whether `at` (screen point) is over the main window's rail.
+fn over_main_bar(at: Point) -> bool {
+    let Some(((x, y), (_, height))) = crate::main_window().and_then(|main| crate::update(main, |view| (view.shell.origin(), view.shell.size()))) else {
         return false;
     };
-    handle.update(cx, |_, window, _| gpui::Bounds::new(window.bounds().origin + bar.origin, bar.size).contains(&at)).unwrap_or(false)
+    Bounds::new(point(x as f32, y as f32), size(crate::rail::RAIL_W, height as f32)).contains(&at)
 }
 
 /// Opens `session` in an OS window of its own whose top-left is at `at` (screen point).
-#[allow(clippy::too_many_arguments)]
-fn open_space(cx: &mut gpui::App, model: SharedModel, extensions: Extensions, session: String, tab_window: bool, pages: Vec<(String, LiveTab)>, chrome: HashMap<String, TabChrome>, at: gpui::Point<Pixels>) {
+/// Opens `session` in an OS window of its own whose top-left is at `at` (screen point).
+fn open_space(model: SharedModel, extensions: Extensions, session: String, tab_window: bool, pages: Vec<(String, LiveTab)>, chrome: HashMap<String, TabChrome>, at: Point) {
     let handoff = Handoff { session, tab_window, extensions, pages, chrome };
-    crate::open_browser_window(cx, gpui::Bounds::new(at, gpui::size(px(1000.), px(700.))), move |cx| {
-        BrowserWindow::new(model, Some(handoff), false, Instant::now(), cx)
-    });
+    crate::open_browser_window(Some((f64::from(at.x), f64::from(at.y))), (1000., 700.), move |shell| BrowserWindow::new(model, Some(handoff), false, Instant::now(), shell));
 }
 
 /// The shared model, seen from one window.
@@ -6532,81 +5063,30 @@ thread_local! {
     static MODEL_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Drag payload for reordering profiles in the rail.
-struct RailDrag(browser_core::Profile);
-
-struct RailDragPreview(browser_core::Profile, Paint);
-
-impl Render for RailDragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        profile_badge(&self.0, false, 30., self.1).opacity(0.85)
-    }
-}
-
 /// The profile's color, or the theme accent when it has none.
-pub(crate) fn profile_tint(profile: &browser_core::Profile, paint: Paint) -> gpui::Hsla {
+pub(crate) fn profile_tint(profile: &browser_core::Profile, paint: Paint) -> Color {
     if profile.color.is_empty() { paint.accent } else { parse_hex(&profile.color) }
 }
 
-/// Profile icon (emoji, Radix icon, or initial) on a wash of its color; the active one gets a stronger wash and a ring.
-pub(crate) fn profile_badge(profile: &browser_core::Profile, active: bool, size: f32, paint: Paint) -> gpui::Div {
-    let tint = profile_tint(profile, paint);
-    div()
-        .relative()
-        .size(px(size))
-        .flex_none()
-        .rounded(px(size * 0.3))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(size * 0.45))
-        .bg(tint.opacity(if active { 0.3 } else { 0.12 }))
-        .border_1()
-        .border_color(if active { tint.opacity(0.9) } else { tint.opacity(0.18) })
-        .text_color(paint.fg)
-        .child(profile_glyph(&profile.icon, &profile.name, size * 0.5, if active { tint } else { paint.fg }))
+/// `profile_badge` for a native sheet.
+pub(crate) fn profile_badge_node(profile: &browser_core::Profile, active: bool, size: f64, paint: Paint) -> crate::native::Node {
+    use crate::native::{text, Ink, Node, Weight};
+    let [r, g, b] = crate::native::rgb(profile_tint(profile, paint));
+    let glyph = if profile.icon.ends_with(".svg") {
+        crate::native::asset(&profile.icon).map(|data| Node::Svg { data, size: size * 0.5, ink: Ink::Primary })
+    } else {
+        let mark = if profile.icon.is_empty() { rail_mark(&profile.name) } else { profile.icon.clone() };
+        Some(text(mark, size * 0.45, Weight::Medium, Ink::Primary))
+    };
+    Node::Swatch { size, fill: Some([r, g, b, if active { 0.3 } else { 0.12 }]), selected: active, action: None, child: glyph.map(Box::new) }
 }
 
 /// Media in use by a profile's pages.
 #[derive(Clone, Copy, Default)]
-struct Activity {
-    camera: bool,
-    microphone: bool,
-    sound: bool,
-}
-
-impl Activity {
-    fn any(self) -> bool {
-        self.camera || self.microphone || self.sound
-    }
-}
-
-/// Tiny dots along the badge's bottom edge, like macOS's privacy dots: green camera, orange microphone, and a
-/// faint dot for sound.
-fn activity_chip(state: Activity, paint: Paint) -> gpui::Div {
-    let dot = |color: gpui::Hsla| div().size(px(4.)).rounded_full().bg(color);
-    h_stack()
-        .absolute()
-        .bottom(px(3.))
-        .left_0()
-        .right_0()
-        .justify_center()
-        .gap(px(3.))
-        .when(state.camera, |row| row.child(dot(parse_hex("#30d158"))))
-        .when(state.microphone, |row| row.child(dot(parse_hex("#ff9f0a"))))
-        .when(state.sound, |row| row.child(dot(paint.fg.opacity(0.55))))
-}
-
-/// Draws an icon value: a `.svg` asset path, an emoji, or (empty) the name's initial.
-pub(crate) fn profile_glyph(icon: &str, name: &str, size: f32, color: gpui::Hsla) -> gpui::AnyElement {
-    // SVGs don't inherit the parent's text color, so it is passed in.
-    if icon.ends_with(".svg") {
-        gpui::svg().path(icon.to_string()).size(px(size)).text_color(color).into_any_element()
-    } else if icon.is_empty() {
-        rail_mark(name).into_any_element()
-    } else {
-        icon.to_string().into_any_element()
-    }
+pub(crate) struct Activity {
+    pub(crate) camera: bool,
+    pub(crate) microphone: bool,
+    pub(crate) sound: bool,
 }
 
 pub(crate) fn rail_mark(name: &str) -> String {
@@ -6619,9 +5099,43 @@ pub(crate) fn rail_mark(name: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn completes_hosts_only_for_bare_words() {
+        let urls = ["https://www.github.com/rust/issues", "http://gitlab.example/"];
+        assert_eq!(host_completion("githu", urls).as_deref(), Some("https://www.github.com/"));
+        assert_eq!(host_completion("GitL", urls).as_deref(), Some("http://gitlab.example/"));
+        assert_eq!(host_completion("www.git", urls).as_deref(), Some("https://www.github.com/"));
+        assert_eq!(host_completion("rust", urls), None);
+        assert_eq!(host_completion("git hub", urls), None);
+        assert_eq!(host_completion("github.com/x", urls), None);
+        assert_eq!(host_completion("", urls), None);
+    }
+
+    #[test]
+    fn colours_parse_and_convert() {
+        assert_eq!(parse_hex("#ff8000"), [1., 128. / 255., 0., 1.]);
+        assert_eq!(parse_hex("bogus"), [0., 0., 0., 1.]);
+        assert_eq!(hsl(0., 1., 0.5), [1., 0., 0., 1.]);
+        assert_eq!(hsl(2. / 3., 1., 0.5), [0., 0., 1., 1.]);
+    }
+
+    #[test]
+    fn fit_on_stage_brings_a_window_back_whole() {
+        let fit = |x, y, w, h| {
+            let frame = fit_on_stage(Frame { x, y, w, h }, 800.0, 600.0);
+            (frame.x, frame.y, frame.w, frame.h)
+        };
+        // Hanging off the right and bottom: moved in, size kept.
+        assert_eq!(fit(500.0, 400.0, 400.0, 300.0), (394.0, 294.0, 400.0, 300.0));
+        // Larger than the stage: shrunk to fit inside its margins.
+        assert_eq!(fit(100.0, 50.0, 1200.0, 900.0), (6.0, 6.0, 788.0, 588.0));
+        // Already on the stage: untouched.
+        assert_eq!(fit(20.0, 30.0, 300.0, 200.0), (20.0, 30.0, 300.0, 200.0));
+    }
+
     fn window_model() -> WindowModel {
         let model = Model::open(browser_storage::Storage::open_in_memory().unwrap()).unwrap();
-        WindowModel { shared: Arc::new(std::sync::Mutex::new(model)), detached: None }
+        WindowModel { shared: std::sync::Arc::new(std::sync::Mutex::new(model)), detached: None }
     }
 
     #[test]
@@ -6674,30 +5188,14 @@ mod tests {
     }
 
     #[test]
-    fn popover_button_toggles() {
-        use Popover::{Bookmarks, History};
-        let (here, there) = (Some(gpui::point(px(5.), px(5.))), Some(gpui::point(px(9.), px(5.))));
-        // Closed: opens.
-        assert_eq!(toggled(None, None, History, here), Some(History));
-        // Open: its press closed it, and the click keeps it closed.
-        assert_eq!(toggled(None, Some((History, here.unwrap())), History, here), None);
-        // Another popover's press closed it: this one opens.
-        assert_eq!(toggled(None, Some((History, here.unwrap())), Bookmarks, here), Some(Bookmarks));
-        // An older outside press doesn't block opening later.
-        assert_eq!(toggled(None, Some((History, there.unwrap())), History, here), Some(History));
-        // Keyboard: plain toggle.
-        assert_eq!(toggled(Some(History), None, History, None), None);
-    }
-
-    #[test]
     fn overlay_drops_page_corner_wedges_it_touches() {
-        let stack = vec![("page".to_string(), r(0., 0., 100., 120.), r(1., 26., 98., 93.))];
+        let stack = vec![("page".to_string(), r(0., 0., 100., 120.), r(0., 0., 100., 120.))];
         let (mut holes, mut notches) = visible_pages(&stack, &r(0., 0., 1000., 1000.));
-        assert_eq!(notches.len(), 2);
+        assert_eq!(notches.len(), 4);
         // A popover whose edge crosses the bottom-left corner square, but not the corner point.
         cut_overlay(&mut holes, &mut notches, &r(5., 60., 40., 55.), 10.);
-        assert!(!notches.contains(&((1., 119.), (10., 110.))));
-        assert!(notches.contains(&((99., 119.), (90., 110.))));
+        assert!(!notches.contains(&((0., 120.), (16., 104.))));
+        assert!(notches.contains(&((100., 120.), (84., 104.))));
     }
 
     #[test]
@@ -6709,19 +5207,19 @@ mod tests {
         let (holes, notches) = visible_pages(&stack, &r(0., 0., 1000., 1000.));
         assert_eq!(visible_pages(&stack, &r(20., 0., 1000., 50.)).0[0].1, r(20., 10., 40., 40.));
         // Front window's bottom-left corner sits on the back page; its top corners are above it.
-        // Each page's own rounded bottom corners get a wedge too, unless a front window covers them.
+        // Each window's own corners the hole reaches get a wedge too, unless a front window covers them.
         assert_eq!(notches, vec![
-            ((60., 100.), (70., 90.)),
-            ((0., 120.), (9., 111.)),
-            ((100., 120.), (91., 111.)),
-            ((60., 100.), (69., 91.)),
-            ((160., 100.), (151., 91.)),
+            ((60., 100.), (76., 84.)),
+            ((0., 120.), (16., 104.)),
+            ((100., 120.), (84., 104.)),
+            ((60., 100.), (76., 84.)),
+            ((160., 100.), (144., 84.)),
         ]);
         let covered = vec![
             ("back".to_string(), r(0., 0., 100., 120.), r(0., 10., 100., 110.)),
             ("front".to_string(), r(-5., 100., 50., 40.), r(-5., 110., 50., 30.)),
         ];
-        assert!(!visible_pages(&covered, &r(0., 0., 1000., 1000.)).1.contains(&((0., 120.), (9., 111.))));
+        assert!(!visible_pages(&covered, &r(0., 0., 1000., 1000.)).1.contains(&((0., 120.), (16., 104.))));
         let back: Vec<_> = holes.iter().filter(|(id, _)| id == "back").map(|(_, rect)| rect.clone()).collect();
         assert_eq!(back, vec![r(0., 100., 100., 20.), r(0., 10., 60., 90.)]);
         assert!(holes.contains(&("front".to_string(), r(60., 10., 100., 90.))));
@@ -6766,8 +5264,8 @@ mod tests {
     #[test]
     fn top_edge_is_a_resize_grip() {
         assert_eq!(grip_edges(80., 2., 400., 300.), Some(Edges::top()));
-        assert_eq!(grip_edges(2., 2., 400., 300.), Some(Edges::top_left()));
-        assert_eq!(grip_edges(398., 2., 400., 300.), Some(Edges::top_right()));
+        assert_eq!(grip_edges(2., 2., 400., 300.), Some(Edges { left: true, right: false, top: true, bottom: false }));
+        assert_eq!(grip_edges(398., 2., 400., 300.), Some(Edges { left: false, right: true, top: true, bottom: false }));
         assert_eq!(grip_edges(80., 20., 400., 300.), None);
     }
 
@@ -6785,11 +5283,11 @@ mod tests {
     #[test]
     fn snapped_halves_tile_the_stage() {
         let (l, r) = (Snap::Left.frame(1000., 700.), Snap::Right.frame(1000., 700.));
-        assert_eq!((l.x, l.y, l.w, l.h), (8., 8., 488., 684.));
-        assert_eq!((r.x, r.w), (504., 488.));
-        assert_eq!(r.x + r.w, 1000. - 8.);
+        assert_eq!((l.x, l.y, l.w, l.h), (6., 6., 491., 688.));
+        assert_eq!((r.x, r.w), (503., 491.));
+        assert_eq!(r.x + r.w, 1000. - 6.);
         let q = Snap::BottomRight.frame(1000., 700.);
-        assert_eq!((q.x, q.y, q.w, q.h), (504., 354., 488., 338.));
+        assert_eq!((q.x, q.y, q.w, q.h), (503., 353., 491., 341.));
     }
 
     #[test]
@@ -6804,12 +5302,12 @@ mod tests {
         let mut left = Snap::Left.frame(1000., 700.);
         left.w = 300.;
         let right = fit_snap(Snap::Right, 1000., 700., &[(Snap::Left, left)]);
-        assert_eq!((right.x, right.x + right.w), (left.x + left.w + SNAP_INSET, 992.));
+        assert_eq!((right.x, right.x + right.w), (left.x + left.w + SNAP_INSET, 994.));
         // A quarter under a shortened quarter in the same column takes the rest of the height.
         let mut top = Snap::TopRight.frame(1000., 700.);
         top.h = 200.;
         let bottom = fit_snap(Snap::BottomRight, 1000., 700., &[(Snap::TopRight, top), (Snap::Left, left)]);
-        assert_eq!((bottom.x, bottom.y, bottom.y + bottom.h), (right.x, top.y + top.h + SNAP_INSET, 692.));
+        assert_eq!((bottom.x, bottom.y, bottom.y + bottom.h), (right.x, top.y + top.h + SNAP_INSET, 694.));
         // No room left for a window: fall back to the plain half.
         left.w = 900.;
         assert_eq!(fit_snap(Snap::Right, 1000., 700., &[(Snap::Left, left)]).x, Snap::Right.frame(1000., 700.).x);
@@ -6825,10 +5323,10 @@ mod tests {
             assert!((f.x - want.x).abs() < 0.01 && (f.w - want.w).abs() < 0.01 && (f.y - want.y).abs() < 0.01 && (f.h - want.h).abs() < 0.01, "{snap:?}");
         }
         // A dragged split at 60% stays at 60%, one inset gap apart.
-        let l = Frame { x: 8., y: 8., w: 592., h: 684. };
-        let r = Frame { x: 608., y: 8., w: 384., h: 684. };
+        let l = Frame { x: 6., y: 6., w: 594., h: 688. };
+        let r = Frame { x: 606., y: 6., w: 388., h: 688. };
         let (l, r) = (rescale_snapped(l, 1000., 700., 2000., 700.), rescale_snapped(r, 1000., 700., 2000., 700.));
-        assert_eq!((l.x + l.w, r.x, r.x + r.w), (1204., 1212., 1992.));
+        assert_eq!((l.x + l.w, r.x, r.x + r.w), (1203., 1209., 1994.));
     }
 
     #[test]
@@ -6836,28 +5334,16 @@ mod tests {
         let all = Edges { left: true, right: true, top: true, bottom: true };
         // Near the left inset: pulled onto it, size kept.
         let f = magnet(Frame { x: 15., y: 200., w: 300., h: 200. }, all, &[], 1000., 700.);
-        assert_eq!((f.x, f.y, f.w, f.h), (8., 200., 300., 200.));
+        assert_eq!((f.x, f.y, f.w, f.h), (6., 200., 300., 200.));
         // Next to a neighbour: sits one inset away from its right edge.
         let other = Frame { x: 100., y: 100., w: 300., h: 300. };
         let f = magnet(Frame { x: 412., y: 150., w: 200., h: 200. }, all, &[other], 1000., 700.);
-        assert_eq!(f.x, 408.);
+        assert_eq!(f.x, 406.);
         // A neighbour far below does not attract sideways.
         let low = Frame { x: 100., y: 600., w: 300., h: 50. };
         assert_eq!(magnet(Frame { x: 412., y: 100., w: 200., h: 200. }, all, &[low], 1000., 700.).x, 412.);
         // Resizing the right edge only moves that edge.
         let f = magnet(Frame { x: 300., y: 200., w: 685., h: 200. }, Edges::right(), &[], 1000., 700.);
-        assert_eq!((f.x, f.w), (300., 692.));
-    }
-
-    #[test]
-    fn resize_cursors_match_the_edge() {
-        assert_eq!(resize_cursor(Edges::left()), CursorStyle::ResizeLeftRight);
-        assert_eq!(resize_cursor(Edges::right()), CursorStyle::ResizeLeftRight);
-        assert_eq!(resize_cursor(Edges::top()), CursorStyle::ResizeUpDown);
-        assert_eq!(resize_cursor(Edges::bottom()), CursorStyle::ResizeUpDown);
-        assert_eq!(resize_cursor(Edges::top_left()), CursorStyle::ResizeUpLeftDownRight);
-        assert_eq!(resize_cursor(Edges::bottom_right()), CursorStyle::ResizeUpLeftDownRight);
-        assert_eq!(resize_cursor(Edges::top_right()), CursorStyle::ResizeUpRightDownLeft);
-        assert_eq!(resize_cursor(Edges::bottom_left()), CursorStyle::ResizeUpRightDownLeft);
+        assert_eq!((f.x, f.w), (300., 694.));
     }
 }

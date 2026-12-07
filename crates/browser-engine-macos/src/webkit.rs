@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -14,14 +14,18 @@ use browser_engine::{DialogKind, EngineEvent, EngineSettings, Hole, LogicalRect,
 use crate::extensions::{Extensions, TabNotifier, SCHEME};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
-use objc2_app_kit::{NSAppearance, NSDragOperation, NSPasteboard, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSTrackingArea, NSTrackingAreaOptions, NSEvent, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPrintInfo, NSWorkspace, NSEventMask, NSEventModifierFlags, NSEventType, NSResponder, NSView, NSWindowOrderingMode};
+use objc2::{define_class, msg_send, sel, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message};
+use objc2_app_kit::{NSAppearance, NSDragOperation, NSPasteboard, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions, NSEvent, NSMenu, NSMenuItem, NSModalResponseOK, NSOpenPanel, NSPrintInfo, NSWorkspace, NSEventMask, NSEventModifierFlags, NSEventType, NSBox, NSBoxType, NSFont, NSGlassEffectView, NSImage, NSResponder, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectView, NSView, NSWindowButton, NSWindowOrderingMode, NSWindowStyleMask};
 use objc2_core_graphics::{CGColor, CGMutablePath};
 use objc2_security::SecTrust;
-use objc2_quartz_core::{kCAFillRuleEvenOdd, CACornerMask, CAShapeLayer, CATransaction};
+use objc2_quartz_core::{
+    kCAFillModeBackwards, kCAFillModeForwards, kCAFillRuleEvenOdd, kCAGravityResizeAspectFill, kCAMediaTimingFunctionEaseOut,
+    CABasicAnimation, CACornerMask, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+    NSValueCATransform3DAdditions,
+};
 use objc2_foundation::{
     ns_string, NSArray, NSBundle, NSData, NSDate, NSDictionary, NSError, NSHTTPCookie, NSObject, NSObjectProtocol,
-    NSKeyValueObservingOptions, NSNumber, NSObjectNSKeyValueObserverRegistration, NSPoint, NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSRect, NSSize, NSString, NSURL, NSURLAuthenticationChallenge, NSURLCredential, NSURLProtectionSpace, NSURLRequest, NSURLResponse, NSURLSessionAuthChallengeDisposition, NSHTTPURLResponse, NSProgress, NSUUID,
+    NSKeyValueObservingOptions, NSNumber, NSObjectNSKeyValueObserverRegistration, NSPoint, NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSRect, NSRunLoop, NSSize, NSString, NSURL, NSURLAuthenticationChallenge, NSURLCredential, NSURLProtectionSpace, NSURLRequest, NSURLResponse, NSURLSessionAuthChallengeDisposition, NSHTTPURLResponse, NSProgress, NSUUID, NSValue,
 };
 use objc2_web_kit::{
     WKContentWorld, WKFindConfiguration, WKMediaCaptureType, WKNavigation, WKNavigationAction,
@@ -41,7 +45,9 @@ thread_local! {
     static POPUPS: RefCell<HashMap<String, Retained<WKWebView>>> = RefCell::new(HashMap::new());
     /// Muted tabs, kept across windows and page re-creation (a suspended tab comes back muted).
     static MUTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-    /// App shortcuts by gpui keystroke (`cmd-shift-t`), shared by every window's key monitor.
+    /// Page views (by address) whose current page the user typed into: suspending them would lose the text.
+    static EDITED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    /// App shortcuts by keystroke (`cmd-shift-t`), shared by every window's key monitor.
     static KEYMAP: RefCell<HashMap<String, Shortcut>> = RefCell::new(HashMap::new());
     /// The page-first shortcut of the last key handed to a page, fired if the page reports it unhandled.
     /// shortcut: a second key pressed before the page's reply overwrites it; key the reply by event if that bites.
@@ -50,9 +56,9 @@ thread_local! {
     static BLOCKLIST: RefCell<Blocklist> = RefCell::new(Blocklist::default());
     /// Camera/microphone requests waiting for the user, by `EngineEvent::Permission::request`.
     static ASKS: RefCell<HashMap<u64, PermissionReply>> = RefCell::new(HashMap::new());
-    /// Password-script messages waiting for the UI, by `EngineEvent::Passwords::request`.
+    /// Password- and store-script messages waiting for the UI, by their event's `request`.
     /// shortcut: a tab closed before the UI answers leaves its entry here; evict on close if that ever matters.
-    static PASSWORD_ASKS: RefCell<HashMap<u64, ScriptReply>> = RefCell::new(HashMap::new());
+    static SCRIPT_ASKS: RefCell<HashMap<u64, ScriptReply>> = RefCell::new(HashMap::new());
     /// Page dialogs waiting for the user, by `EngineEvent::Dialog::request`.
     static DIALOGS: RefCell<HashMap<u64, DialogReply>> = RefCell::new(HashMap::new());
     static PRIVATE_STORES: RefCell<HashMap<String, Retained<WKWebsiteDataStore>>> = RefCell::new(HashMap::new());
@@ -69,6 +75,8 @@ struct Download {
     tab_id: String,
     /// WebKit waits on this for the file to write to, until `save_download`.
     choose: Option<RcBlock<dyn Fn(*mut NSURL)>>,
+    /// The name an extension asked for (`downloads.download({ filename })`), over WebKit's suggestion.
+    filename: Option<String>,
 }
 
 define_class!(
@@ -92,7 +100,8 @@ define_class!(
             let asked = DOWNLOADS.with_borrow_mut(|downloads| {
                 let (id, entry) = downloads.iter_mut().find(|(_, entry)| std::ptr::eq(&*entry.download, download))?;
                 entry.choose = Some(completion_handler.copy());
-                entry.events.send(EngineEvent::Download { tab_id: entry.tab_id.clone(), url, filename: ns_string(suggested_filename), download: *id }).ok()
+                let filename = entry.filename.clone().unwrap_or_else(|| ns_string(suggested_filename));
+                entry.events.send(EngineEvent::Download { tab_id: entry.tab_id.clone(), url, filename, download: *id }).ok()
             });
             if asked.is_none() {
                 completion_handler.call((std::ptr::null_mut(),));
@@ -120,6 +129,21 @@ impl NxDownloadDelegate {
 
 fn download_progress(download: &WKDownload) -> Retained<NSProgress> {
     unsafe { msg_send![download, progress] }
+}
+
+/// Records a download WebKit started, so its file is asked for through `events`; returns its id.
+fn track_download(download: &WKDownload, events: Sender<EngineEvent>, tab_id: String, filename: Option<String>) -> u64 {
+    let id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
+    DOWNLOAD_DELEGATE.with(|delegate| unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&**delegate))) });
+    let entry = Download { download: download.retain(), events, tab_id, choose: None, filename };
+    DOWNLOADS.with_borrow_mut(|downloads| downloads.insert(id, entry));
+    id
+}
+
+/// `chrome.downloads.download`: fetches `url` with `view`'s cookies and saves it as page downloads are; `started` gets its id.
+pub(crate) fn download_for_extension(view: &WKWebView, url: &NSURL, filename: Option<String>, events: Sender<EngineEvent>, started: impl Fn(u64) + 'static) {
+    let block = RcBlock::new(move |download: NonNull<WKDownload>| started(track_download(unsafe { download.as_ref() }, events.clone(), String::new(), filename.clone())));
+    unsafe { view.startDownloadUsingRequest_completionHandler(&NSURLRequest::requestWithURL(url), &block) };
 }
 
 fn finish_download(download: &WKDownload, error: Option<String>) {
@@ -278,6 +302,16 @@ define_class!(
                 let _ = self.ivars().events.borrow().send(EngineEvent::Peek { url });
                 return;
             }
+            // ⌘-click and middle-click (button 2 on macOS) open the link in a new tab, as in Safari and Chrome.
+            let flags = navigation_action.modifierFlags();
+            let new_tab = navigation_action.navigationType() == WKNavigationType::LinkActivated
+                && (flags.contains(NSEventModifierFlags::Command) || navigation_action.buttonNumber() == 2);
+            if let (true, Some(url)) = (new_tab, target.clone().filter(|url| url.starts_with("https://") || url.starts_with("http://"))) {
+                decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                let background = !flags.contains(NSEventModifierFlags::Shift);
+                let _ = self.ivars().events.borrow().send(EngineEvent::OpenLink { url, from: self.ivars().tab_id.clone(), background });
+                return;
+            }
             if let (true, true, Some(url)) = (main_frame, from_extension, target.filter(|url| url.starts_with("https://") || url.starts_with("http://"))) {
                 decision_handler.call((WKNavigationActionPolicy::Cancel,));
                 let _ = self.ivars().events.borrow().send(EngineEvent::OpenInNewTab { url, from: None });
@@ -344,6 +378,7 @@ define_class!(
 
         #[unsafe(method(webView:didFinishNavigation:))]
         unsafe fn webView_didFinishNavigation(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            EDITED.with_borrow_mut(|edited| edited.remove(&(std::ptr::from_ref(web_view) as usize)));
             self.emit_page(web_view, false);
         }
 
@@ -406,6 +441,17 @@ define_class!(
                 url: web_view.URL().and_then(|url| url.absoluteString()).map(|url| ns_string(&url)).unwrap_or_default(),
                 message: ns_string(&error.localizedDescription()),
             });
+        }
+
+        /// The page's process crashed or was killed: say so with a Reload link instead of leaving it blank.
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        unsafe fn webViewWebContentProcessDidTerminate(&self, web_view: &WKWebView) {
+            let Some(url) = web_view.URL() else {
+                return;
+            };
+            let address = url.absoluteString().map(|url| ns_string(&url)).unwrap_or_default();
+            let html = NSString::from_str(&error_page("This Page Stopped Working", "A problem occurred with this webpage.", Some(("Reload", &address))));
+            let _: () = msg_send![web_view, _loadAlternateHTMLString: &*html, baseURL: &*url, forUnreachableURL: &*url];
         }
 
         /// Accepts a server certificate only for hosts the user chose to visit anyway; everything else is WebKit's call.
@@ -500,7 +546,7 @@ define_class!(
         #[unsafe(method(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:))]
         unsafe fn webView_runOpenPanelWithParameters_initiatedByFrame_completionHandler(
             &self,
-            _web_view: &WKWebView,
+            web_view: &WKWebView,
             parameters: &objc2_web_kit::WKOpenPanelParameters,
             _frame: &objc2_web_kit::WKFrameInfo,
             completion_handler: &block2::DynBlock<dyn Fn(*mut NSArray<NSURL>)>,
@@ -508,8 +554,16 @@ define_class!(
             let panel = NSOpenPanel::openPanel(MainThreadMarker::from(self));
             panel.setAllowsMultipleSelection(parameters.allowsMultipleSelection());
             panel.setCanChooseDirectories(parameters.allowsDirectories());
-            let urls = (panel.runModal() == NSModalResponseOK).then(|| panel.URLs());
-            completion_handler.call((urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut()),));
+            let (picked, done) = (panel.clone(), completion_handler.copy());
+            let handler = RcBlock::new(move |response: isize| {
+                let urls = (response == NSModalResponseOK).then(|| picked.URLs());
+                done.call((urls.as_ref().map_or(std::ptr::null_mut(), |urls| Retained::as_ptr(urls).cast_mut()),));
+            });
+            // A sheet on the page's window: an app-modal panel blocked every window and let timers re-enter.
+            match web_view.window() {
+                Some(window) => panel.beginSheetModalForWindow_completionHandler(&window, &handler),
+                None => panel.beginWithCompletionHandler(&handler),
+            }
         }
 
         #[unsafe(method(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:))]
@@ -526,7 +580,12 @@ define_class!(
                 WKMediaCaptureType::CameraAndMicrophone => "camera-microphone",
                 _ => "camera",
             };
-            let origin = format!("{}://{}", ns_string(&origin.protocol()), ns_string(&origin.host()));
+            // The port too (0 is the scheme's default): a grant to localhost:3000 isn't one to localhost:8080.
+            let port = match unsafe { origin.port() } {
+                0 => String::new(),
+                port => format!(":{port}"),
+            };
+            let origin = format!("{}://{}{port}", ns_string(&origin.protocol()), ns_string(&origin.host()));
             let key = format!("{origin}\n{kind}");
             let decision = self
                 .ivars()
@@ -606,6 +665,13 @@ define_class!(
             message: &WKScriptMessage,
         ) {
             if ns_string(&message.name()) == "nxShortcut" {
+                // A popup shares its opener's handlers, so the view comes from the message, not this delegate.
+                if message.body().downcast_ref::<NSString>().is_some_and(|body| ns_string(body) == "edited") {
+                    if let Some(view) = message.webView() {
+                        EDITED.with_borrow_mut(|edited| edited.insert(Retained::as_ptr(&view) as usize));
+                    }
+                    return;
+                }
                 if let Some((window_no, shortcut)) = PENDING_PAGE_FIRST.take() {
                     send_event(window_no, EngineEvent::Shortcut(shortcut));
                 }
@@ -621,6 +687,18 @@ define_class!(
             message: &WKScriptMessage,
             reply_handler: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSString)>,
         ) {
+            // The Chrome Web Store listing's button (`store.js`). The extension is the one the tab's address names.
+            if ns_string(&message.name()) == "nxStore" {
+                let url = message.webView().filter(|_| message.frameInfo().isMainFrame()).and_then(|view| view.URL()).and_then(|url| url.absoluteString()).map(|url| url.to_string());
+                let Some(id) = url.filter(|url| url.starts_with("https://")).and_then(|url| browser_extensions::store_id(&url)) else {
+                    return reply_json(reply_handler, "null");
+                };
+                let install = message.body().downcast_ref::<NSString>().is_some_and(|body| ns_string(body) == "install");
+                let request = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
+                SCRIPT_ASKS.with_borrow_mut(|asks| asks.insert(request, reply_handler.copy()));
+                let _ = self.ivars().events.borrow().send(EngineEvent::StoreButton { id, install, request });
+                return;
+            }
             // The frame's real origin, from WebKit: the page script could claim any.
             let origin = message.frameInfo().securityOrigin();
             let (protocol, host, port) = (ns_string(&origin.protocol()), ns_string(&origin.host()), origin.port());
@@ -634,7 +712,7 @@ define_class!(
             let origin = if default_port { format!("{protocol}://{host}") } else { format!("{protocol}://{host}:{port}") };
             // WebKit wants each reply handler called exactly once, so it waits here until the UI answers.
             let request = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
-            PASSWORD_ASKS.with_borrow_mut(|asks| asks.insert(request, reply_handler.copy()));
+            SCRIPT_ASKS.with_borrow_mut(|asks| asks.insert(request, reply_handler.copy()));
             let _ = self.ivars().events.borrow().send(EngineEvent::Passwords {
                 tab_id: self.ivars().tab_id.clone(),
                 origin,
@@ -677,10 +755,7 @@ impl NxWebDelegate {
     }
 
     fn track_download(&self, download: &WKDownload) {
-        let id = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
-        DOWNLOAD_DELEGATE.with(|delegate| unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&**delegate))) });
-        let entry = Download { download: download.retain(), events: self.ivars().events.borrow().clone(), tab_id: self.ivars().tab_id.clone(), choose: None };
-        DOWNLOADS.with_borrow_mut(|downloads| downloads.insert(id, entry));
+        track_download(download, self.ivars().events.borrow().clone(), self.ivars().tab_id.clone(), None);
     }
 
     fn open_popup(&self, web_view: &WKWebView, configuration: &WKWebViewConfiguration, navigation_action: &WKNavigationAction) -> Option<Retained<WKWebView>> {
@@ -764,6 +839,18 @@ pub struct MacEngine {
     bounds: LogicalRect,
     stacked: Vec<String>,
     placed_holes: Option<(Vec<Hole>, Vec<Notch>, NSSize)>,
+    /// Native new tab pages by tab id: placed, stacked and faded like pages, but no WebKit inside.
+    homes: HashMap<String, Retained<NSView>>,
+    /// Where each home was last placed (content coordinates), for one made after its first placement.
+    home_frames: HashMap<String, Option<NSRect>>,
+    /// Native chrome by key (the rail, …), over the root view: the view placed, and the one holding the content.
+    bars: HashMap<String, (Retained<NSView>, Retained<NSView>)>,
+    /// Browser window frames by key, each stacked just above its page.
+    frames: HashMap<String, Retained<crate::frame::NxFrameView>>,
+    /// The snap preview while a dragged window would snap.
+    snap: Option<Retained<NSView>>,
+    /// The window's own background under everything, and the wallpaper it shows (empty for Liquid Glass).
+    backdrop: Option<(Retained<NSView>, String)>,
     permissions: Arc<Mutex<HashMap<String, String>>>,
     settings: EngineSettings,
     https_only: Arc<AtomicBool>,
@@ -780,6 +867,10 @@ pub struct MacEngine {
     held_loads: HeldLoads,
     /// Tabs whose next page must not start media on its own (restored at launch or woken from suspension).
     hold_media: HashSet<String>,
+    /// Suspended tabs' back/forward lists and scroll positions (`interactionState`), restored when they wake.
+    saved_states: HashMap<String, Retained<AnyObject>>,
+    /// Closed tabs' pages (URL) and history, newest last, for ⇧⌘T to bring back with Back working.
+    closed_states: Vec<(String, Retained<AnyObject>)>,
     extensions: Extensions,
 }
 
@@ -810,6 +901,12 @@ impl MacEngine {
             bounds: LogicalRect { x: 0.0, y: 0.0, width: 1.0, height: 1.0 },
             stacked: Vec::new(),
             placed_holes: None,
+            homes: HashMap::new(),
+            home_frames: HashMap::new(),
+            bars: HashMap::new(),
+            frames: HashMap::new(),
+            snap: None,
+            backdrop: None,
             permissions,
             settings: EngineSettings::default(),
             https_only: Arc::new(AtomicBool::new(false)),
@@ -820,6 +917,8 @@ impl MacEngine {
             cookie_used: HashSet::new(),
             held_loads: Rc::new(RefCell::new(HashMap::new())),
             hold_media: HashSet::new(),
+            saved_states: HashMap::new(),
+            closed_states: Vec::new(),
         }
     }
 
@@ -842,14 +941,7 @@ impl MacEngine {
             self.cookie_dir = None;
             return;
         }
-        self.cookie_restore = std::fs::read_dir(&dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "plist"))
-            .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
-            .collect();
+        self.cookie_restore = cookie_snapshots(&dir);
         self.cookie_dir = Some(dir);
     }
 
@@ -860,7 +952,8 @@ impl MacEngine {
         };
         for id in &self.cookie_used {
             // Saving mid-restore would overwrite the snapshot with the cookies not yet put back.
-            if self.held_loads.borrow().contains_key(id) {
+            // Private stores live in memory only: their cookies never touch the disk.
+            if id.starts_with(PRIVATE_PREFIX) || self.held_loads.borrow().contains_key(id) {
                 continue;
             }
             let Ok(store) = data_store(id, mtm) else {
@@ -930,6 +1023,14 @@ impl MacEngine {
 
     /// Makes the tab's page first responder, so keys and page shortcuts reach it without a click.
     pub fn focus_page(&mut self, tab_id: &str) {
+        // A blank tab's hidden page would take the keys from its new tab page.
+        if let Some(home) = self.homes.get(tab_id) {
+            if let (Some(window), true) = (home.window(), home.isKindOfClass(crate::term::NxTermView::class())) {
+                window.makeFirstResponder(Some(home));
+                return;
+            }
+            return crate::popover::focus_embed(tab_id, false);
+        }
         let Some(live) = self.tabs.get(tab_id) else {
             return;
         };
@@ -956,18 +1057,309 @@ impl MacEngine {
         self.extensions.handle().changed(tab_id);
     }
 
+    /// Pops up a native menu at `at`, in window coordinates (top-left origin): `None` is a separator,
+    /// `Some((title, enabled))` an item. A pick comes back as `EngineEvent::MenuPick` with its index in `items`.
+    pub fn show_menu(&self, items: &[Option<(&str, bool)>], at: (f64, f64)) {
+        self.pop_up_menu(at, |menu, mtm| {
+            for (index, item) in items.iter().enumerate() {
+                let Some((title, enabled)) = item else {
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    continue;
+                };
+                let entry = menu_item(mtm, title, sel!(pickContextItem:), "", false);
+                entry.setTag(index as isize);
+                entry.setEnabled(*enabled);
+                MENU_TARGET.with(|target| unsafe { entry.setTarget(Some(target)) });
+                menu.addItem(&entry);
+            }
+        });
+    }
+
+    /// Pops up an extension's own menu for its toolbar button at `at`, as `show_menu` places it; WebKit runs the
+    /// picked item. Nothing when the extension adds none.
+    pub fn show_action_menu(&self, id: &str, store_id: &str, tab_id: Option<&str>, at: (f64, f64)) {
+        let items = self.extensions.action_menu(id, store_id, tab_id);
+        if !items.is_empty() {
+            self.pop_up_menu(at, |menu, _| items.iter().for_each(|item| menu.addItem(item)));
+        }
+    }
+
+    fn pop_up_menu(&self, at: (f64, f64), fill: impl FnOnce(&NSMenu, MainThreadMarker)) {
+        let Some(content) = self.content.clone() else {
+            return;
+        };
+        let mtm = MainThreadMarker::new().expect("menus are shown on the main thread");
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!(""));
+        // Items keep the enabled state they were given, extensions' disabled ones included.
+        menu.setAutoenablesItems(false);
+        // The 13pt the chrome uses, not AppKit's larger default menu font.
+        unsafe { menu.setFont(Some(&NSFont::menuFontOfSize(13.0))) };
+        fill(&menu, mtm);
+        let y = if content.isFlipped() { at.1 } else { content.bounds().size.height - at.1 };
+        let window_no = self.window_no;
+        // Off the run loop: a menu's tracking loop inside an event handler would re-enter the UI.
+        let show = RcBlock::new(move || {
+            CONTEXT_MENU_WINDOW.set(window_no);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::new(at.0, y), Some(&content));
+        });
+        unsafe { NSRunLoop::mainRunLoop().performBlock(&show) };
+    }
+
+    /// Shows a native popover of `content` by `anchor` (window coordinates), or updates the one open under `key`.
+    /// A `transient` one closes on any press outside it.
+    pub fn present_popover(&self, key: u64, anchor: &LogicalRect, edge: crate::Edge, width: f64, transient: bool, content: &crate::Node) {
+        if let Some(view) = &self.content {
+            crate::popover::present(self.window_no, view, key, anchor, edge, width, transient, content);
+        }
+    }
+
+    pub fn close_popover(&self) {
+        crate::popover::close();
+    }
+
+    pub fn popover_shown(&self) -> bool {
+        crate::popover::is_shown()
+    }
+
+    /// Whether the popover under `key` just closed, so the click that closed it doesn't reopen it.
+    pub fn popover_just_closed(&self, key: u64) -> bool {
+        crate::popover::just_closed(key)
+    }
+
+    /// Shows a native sheet of `content` on this window, or updates the one open under `key`.
+    pub fn present_sheet(&self, key: u64, width: f64, content: &crate::Node) {
+        // Over settings while it is open: that is where the button opening it was pressed.
+        if let Some(window) = crate::popover::native_window().or_else(|| self.content.as_ref().and_then(|view| view.window())) {
+            crate::popover::present_sheet(self.window_no, &window, key, width, content);
+        }
+    }
+
+    pub fn close_sheet(&self) {
+        crate::popover::close_sheet(Some(self.window_no));
+    }
+
+    /// Shows `content` in a native window titled `title`, or updates the one open under `key`.
+    pub fn present_window(&self, key: u64, title: &str, width: f64, content: &crate::Node) {
+        if let Some(window) = self.content.as_ref().and_then(|view| view.window()) {
+            crate::popover::present_window(self.window_no, &window, key, title, width, content);
+        }
+    }
+
+    pub fn close_window(&self) {
+        crate::popover::close_window(Some(self.window_no));
+    }
+
+    /// Shows `content` on a floating glass panel centred `top` points below this window's top, or updates it.
+    pub fn present_panel(&self, key: u64, width: f64, top: f64, content: &crate::Node) {
+        self.float(crate::Float::Palette, key, width, crate::Place::Top { x: None, y: top }, false, content);
+    }
+
+    pub fn close_panel(&self) {
+        crate::popover::close_float(crate::Float::Palette, Some(self.window_no), false);
+    }
+
+    /// Shows clickable rows on a glass panel whose top-left is `at` (window coordinates), never taking key from
+    /// the field being typed in; or updates them.
+    pub fn show_list(&self, key: u64, at: (f64, f64), width: f64, content: &crate::Node) {
+        self.float(crate::Float::List, key, width, crate::Place::Top { x: Some(at.0), y: at.1 }, false, content);
+    }
+
+    pub fn close_list(&self) {
+        crate::popover::close_float(crate::Float::List, Some(self.window_no), false);
+    }
+
+    /// Shows the find bar on a glass panel whose top-left is `at` (window coordinates), taking key when it opens;
+    /// or updates and moves it.
+    pub fn show_find(&self, at: (f64, f64), width: f64, content: &crate::Node) {
+        self.float(crate::Float::Find, 1, width, crate::Place::Top { x: Some(at.0), y: at.1 }, false, content);
+    }
+
+    pub fn close_find(&self) {
+        crate::popover::close_float(crate::Float::Find, Some(self.window_no), false);
+    }
+
+    /// Puts the caret back in the find bar's field.
+    pub fn focus_find(&self) {
+        crate::popover::focus_float(crate::Float::Find, self.window_no);
+    }
+
+    /// Shows `text` in a glass toast at the bottom of this window, fading in when `animate`.
+    pub fn show_toast(&self, text: &str, animate: bool) {
+        if let Some(window) = self.content.as_ref().and_then(|view| view.window()) {
+            crate::popover::show_toast(self.window_no, &window, text, animate);
+        }
+    }
+
+    pub fn hide_toast(&self, animate: bool) {
+        crate::popover::close_float(crate::Float::Toast, Some(self.window_no), animate);
+    }
+
+    fn float(&self, kind: crate::Float, key: u64, width: f64, place: crate::Place, animate: bool, content: &crate::Node) {
+        if let Some(window) = self.content.as_ref().and_then(|view| view.window()) {
+            crate::popover::present_float(kind, self.window_no, &window, key, width, place, animate, content);
+        }
+    }
+
+    /// A reopened closed tab (`tab_id`, now showing `url`) gets back the history it had when closed.
+    pub fn restore_closed(&mut self, url: &str, tab_id: &str) {
+        let Some(at) = self.closed_states.iter().rposition(|(closed, _)| closed == url) else {
+            return;
+        };
+        let (_, state) = self.closed_states.remove(at);
+        match self.tabs.get(tab_id) {
+            Some(live) => unsafe { live.view.setInteractionState(Some(&state)) },
+            None => {
+                self.saved_states.insert(tab_id.to_string(), state);
+            }
+        }
+    }
+
+    /// Downloads `url` with tab `tab_id`'s cookies (or any open page's), as Retry does; false with no page to use.
+    pub fn download(&self, tab_id: &str, url: &str) -> bool {
+        let (Some(live), Some(address)) = (self.tabs.get(tab_id).or_else(|| self.tabs.values().next()), NSURL::URLWithString(&NSString::from_str(url))) else {
+            return false;
+        };
+        let (events, tab) = (self.events_tx.clone(), tab_id.to_string());
+        let block = RcBlock::new(move |download: NonNull<WKDownload>| {
+            track_download(unsafe { download.as_ref() }, events.clone(), tab.clone(), None);
+        });
+        unsafe { live.view.startDownloadUsingRequest_completionHandler(&NSURLRequest::requestWithURL(&address), &block) };
+        true
+    }
+
+    /// Asks tab `tab_id`'s page whether it may close (its `beforeunload`, via Safari's private `_tryClose`).
+    /// `false`: the page is deciding, and sends `CloseTab` once it agrees (or after WebKit's timeout).
+    pub fn try_close(&self, tab_id: &str) -> bool {
+        self.tabs.get(tab_id).is_none_or(|live| unsafe { msg_send![&*live.view, _tryClose] })
+    }
+
+    /// Whether the user typed into tab `tab_id`'s current page, which suspending it would throw away.
+    pub fn has_edits(&self, tab_id: &str) -> bool {
+        self.tabs.get(tab_id).is_some_and(|live| EDITED.with_borrow(|edited| edited.contains(&(Retained::as_ptr(&live.view) as usize))))
+    }
+
+    /// Whether ⌘ is held now, for a click that opens in a new tab with it.
+    pub fn command_held(&self) -> bool {
+        NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Command)
+    }
+
+    /// While on, every key press goes to this window as `EngineEvent::RecordedKey` instead of running anything.
+    pub fn record_keys(&self, on: bool) {
+        RECORDING.set(on.then_some(self.window_no));
+    }
+
+    /// Replaces the text in the open popover's or sheet's field `field`.
+    pub fn set_popover_field(&self, field: u32, text: &str) {
+        crate::popover::set_field(field, text);
+    }
+
     /// Load progress in 0..=1 while the tab's page is loading.
     pub fn progress(&self, tab_id: &str) -> Option<f64> {
         let live = self.tabs.get(tab_id)?;
         unsafe { live.view.isLoading() }.then(|| unsafe { live.view.estimatedProgress() })
     }
 
-    /// Fades the page view; it is a native view, so GPUI opacity does not reach it.
+    /// Fades the page view.
     pub fn set_alpha(&mut self, tab_id: &str, alpha: f64) {
         // Runs every frame for every page; most frames change nothing.
         if let Some(live) = self.tabs.get(tab_id).filter(|live| live.view.alphaValue() != alpha) {
             live.view.setAlphaValue(alpha);
         }
+        if let Some(home) = self.homes.get(tab_id).filter(|home| home.alphaValue() != alpha && self.owns(home)) {
+            home.setAlphaValue(alpha);
+        }
+    }
+
+    /// Whether tab `tab_id` has a new tab page here (rather than a page or nothing).
+    pub fn has_home(&self, tab_id: &str) -> bool {
+        self.homes.contains_key(tab_id)
+    }
+
+    /// Whether tab `tab_id` shows a web page here (not a new tab page or a terminal).
+    pub fn has_page(&self, tab_id: &str) -> bool {
+        !self.homes.contains_key(tab_id) && self.tabs.contains_key(tab_id)
+    }
+
+    /// Shrinks window `tab_id` (its page, and frame `frame_key` over it) a little toward `chip` and fades it out
+    /// (`into`), or the reverse; both rects in the content, top-left origin.
+    /// Core Animation moves the views' layers, so nothing lays out again in flight, as when macOS minimizes a window.
+    /// Flown in, it stays out of sight until hidden; showing it again drops that.
+    pub fn morph_window(&mut self, tab_id: &str, frame_key: &str, shell: LogicalRect, chip: LogicalRect, into: bool) {
+        let Some(content) = self.content.clone() else {
+            return;
+        };
+        let page = match self.homes.get(tab_id).filter(|home| self.owns(home)) {
+            Some(home) => Some(home.clone()),
+            None => self.tabs.get(tab_id).filter(|live| !in_fullscreen(&live.view)).map(|live| Retained::into_super(live.view.clone())),
+        };
+        let frame = self.frames.get(frame_key).map(|view| Retained::into_super(view.clone()));
+        let height = content.bounds().size.height;
+        // Centres in the content's own coordinates (bottom-left origin), where the views' frames are.
+        let centre = |rect: &LogicalRect| (rect.x + rect.width / 2., height - rect.y - rect.height / 2.);
+        let (from, to) = (centre(&shell), centre(&chip));
+        let scale = MORPH_SCALE;
+        // Only a nudge toward the shelf, so it reads as going there without flying across the stage.
+        let to = (from.0 + (to.0 - from.0) * MORPH_DRIFT, from.1 + (to.1 - from.1) * MORPH_DRIFT);
+        for view in [page, frame].into_iter().flatten() {
+            let Some(layer) = view.layer() else {
+                continue;
+            };
+            // The layer turns about its anchor: shrink about the shell's centre, then carry that onto the chip's.
+            let (origin, size, anchor) = (view.frame().origin, view.frame().size, layer.anchorPoint());
+            let pivot = (origin.x + anchor.x * size.width, origin.y + anchor.y * size.height);
+            let moved = CATransform3D {
+                m11: scale, m12: 0., m13: 0., m14: 0.,
+                m21: 0., m22: scale, m23: 0., m24: 0.,
+                m31: 0., m32: 0., m33: 1., m34: 0.,
+                m41: (1. - scale) * (from.0 - pivot.0) + (to.0 - from.0),
+                m42: (1. - scale) * (from.1 - pivot.1) + (to.1 - from.1),
+                m43: 0., m44: 1.,
+            };
+            let rest = CATransform3D { m11: 1., m22: 1., m41: 0., m42: 0., ..moved };
+            let (start, end) = if into { (rest, moved) } else { (moved, rest) };
+            let duration = if into { MORPH_IN } else { MORPH_OUT };
+            let ease = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+            let fly = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform")));
+            fly.setDuration(duration);
+            fly.setTimingFunction(Some(&ease));
+            let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+            fade.setDuration(duration);
+            fade.setTimingFunction(Some(&ease));
+            let full = NSNumber::new_f32(layer.opacity());
+            let none = NSNumber::new_f32(0.);
+            unsafe {
+                fly.setFromValue(Some(&NSValue::valueWithCATransform3D(start)));
+                fly.setToValue(Some(&NSValue::valueWithCATransform3D(end)));
+                fade.setFromValue(Some(if into { &full } else { &none }));
+                fade.setToValue(Some(if into { &none } else { &full }));
+            }
+            for animation in [&*fly, &**fade] {
+                if into {
+                    animation.setFillMode(unsafe { kCAFillModeForwards });
+                    animation.setRemovedOnCompletion(false);
+                } else {
+                    animation.setFillMode(unsafe { kCAFillModeBackwards });
+                }
+            }
+            layer.addAnimation_forKey(&fly, Some(ns_string!("morph")));
+            layer.addAnimation_forKey(&fade, Some(ns_string!("morph-fade")));
+        }
+    }
+
+    /// How far down tab `tab_id`'s page its title strip covers it, as Safari's toolbar does: the page lays out below
+    /// it and scrolls up under it. 0 when the page starts below the strip. A new tab page leaves room for it itself.
+    pub fn set_page_top(&mut self, tab_id: &str, top: f64) {
+        if let Some(home) = self.homes.get(tab_id).filter(|home| self.owns(home)) {
+            round_corners(home, top > 0.);
+            return;
+        }
+        let Some(live) = self.tabs.get(tab_id).filter(|live| !in_fullscreen(&live.view)) else {
+            return;
+        };
+        if unsafe { live.view.obscuredContentInsets() }.top != top {
+            unsafe { live.view.setObscuredContentInsets(objc2_foundation::NSEdgeInsets { top, left: 0., bottom: 0., right: 0. }) };
+        }
+        round_corners(&live.view, top > 0.);
     }
 
     /// Opens WebKit's native Web Inspector for the tab (private `_inspector`; needs developer extras on).
@@ -1151,9 +1543,9 @@ impl MacEngine {
         }
     }
 
-    /// Answers a password-script message with JSON (`null` when there is nothing to say).
-    pub fn answer_passwords(&mut self, request: u64, json: &str) {
-        if let Some(reply) = PASSWORD_ASKS.with_borrow_mut(|asks| asks.remove(&request)) {
+    /// Answers a password- or store-script message with JSON (`null` when there is nothing to say).
+    pub fn answer_script(&mut self, request: u64, json: &str) {
+        if let Some(reply) = SCRIPT_ASKS.with_borrow_mut(|asks| asks.remove(&request)) {
             reply_json(&reply, json);
         }
     }
@@ -1211,7 +1603,7 @@ impl MacEngine {
         }
         let rects = placed.iter().map(|hole| hole.rect).collect::<Vec<_>>();
         with_window(self.window_no, |state| state.holes = placed);
-        // Mask changes must land in the same frame as the GPUI paint, not animate in.
+        // Mask changes must land in the same frame as the layout, not animate in.
         CATransaction::begin();
         CATransaction::setDisableActions(true);
         unsafe {
@@ -1255,18 +1647,510 @@ impl MacEngine {
         CATransaction::commit();
     }
 
-    /// Orders live page views back to front, directly below the GPUI chrome view.
-    pub fn stack_tabs(&mut self, ids: &[String]) {
+    /// Orders windows back to front, directly below the root view: each one's page (by tab id), then its
+    /// frame (by frame key) over it.
+    pub fn stack_tabs(&mut self, windows: &[(String, String)]) {
+        let ids = windows.iter().flat_map(|(page, frame)| [page.clone(), frame.clone()]).collect::<Vec<_>>();
         // Restacking re-adds views to our window, which would pull a fullscreen page out of WebKit's.
         if self.stacked == ids || self.tabs.values().any(|live| in_fullscreen(&live.view)) {
             return;
         }
-        self.stacked = ids.to_vec();
-        for id in ids {
-            if let Some(live) = self.tabs.get(id) {
+        self.stacked = ids;
+        for (page, frame) in windows {
+            if let Some(home) = self.homes.get(page) {
+                if self.owns(home) {
+                    self.insert_below_chrome(home);
+                }
+            } else if let Some(live) = self.tabs.get(page) {
                 self.insert_below_chrome(&live.view);
             }
+            if let Some(view) = self.frames.get(frame) {
+                self.insert_below_chrome(view);
+            }
         }
+    }
+
+    /// Shows browser window frame `key` as `style` says, with `strip` in its title strip; `stack_tabs` orders it
+    /// above its page.
+    pub fn set_window_frame(&mut self, key: &str, style: crate::FrameStyle, strip: &crate::Node) {
+        let (Some(mtm), Some(content)) = (MainThreadMarker::new(), self.content.clone()) else {
+            return;
+        };
+        let view = match self.frames.get(key) {
+            Some(view) => view.clone(),
+            None => {
+                let view = crate::frame::NxFrameView::new(mtm, key, self.window_no, style.clone());
+                self.insert_below_chrome(&view);
+                self.frames.insert(key.to_string(), view.clone());
+                // Not yet in its place among the pages.
+                self.stacked.clear();
+                view
+            }
+        };
+        view.apply(style, content.bounds().size.height);
+        // Stretched, so resizing the window lays the strip out again rather than rebuilding it.
+        crate::popover::embed(self.window_no, &self.frame_key(key), view.strip(), 0., true, strip);
+    }
+
+    /// Moves window frame `key` to `shell` as its page moves, in the same pass, so the two never part.
+    pub fn place_window_frame(&self, key: &str, shell: LogicalRect) {
+        if let (Some(view), Some(content)) = (self.frames.get(key), &self.content) {
+            let style = crate::FrameStyle { shell, ..view.style() };
+            view.apply(style, content.bounds().size.height);
+        }
+    }
+
+    /// Shows where a dragged window would snap to, `rect` in the window (top-left origin), or nothing; a light tint
+    /// over whatever is there rather than glass, which would blur away the window being dragged.
+    pub fn set_snap(&mut self, rect: Option<LogicalRect>, radius: f64, accent: [f64; 4]) {
+        let (Some(mtm), Some(content)) = (MainThreadMarker::new(), self.content.clone()) else {
+            return;
+        };
+        let Some(rect) = rect else {
+            if let Some(view) = self.snap.take() {
+                view.removeFromSuperview();
+            }
+            return;
+        };
+        let frame = NSRect::new(NSPoint::new(rect.x, content.bounds().size.height - rect.y - rect.height), NSSize::new(rect.width, rect.height));
+        let fresh = self.snap.is_none();
+        let view = self.snap.get_or_insert_with(|| {
+            let view = NSView::new(mtm);
+            view.setWantsLayer(true);
+            if let Some(layer) = view.layer() {
+                let [r, g, b, _] = accent;
+                layer.setCornerRadius(radius);
+                layer.setBorderWidth(2.);
+                layer.setBorderColor(Some(&CGColor::new_srgb(r, g, b, 0.9)));
+                layer.setBackgroundColor(Some(&CGColor::new_srgb(r, g, b, 0.2)));
+            }
+            match &self.chrome {
+                Some(chrome) => content.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Above, Some(chrome)),
+                None => content.addSubview(&view),
+            }
+            view.setFrame(frame);
+            view.setAlphaValue(0.);
+            view
+        });
+        // Fades in where it first shows, then glides from target to target.
+        if fresh || view.frame() != frame {
+            let view = view.clone();
+            let changes = RcBlock::new(move |context: std::ptr::NonNull<objc2_app_kit::NSAnimationContext>| {
+                let context = unsafe { context.as_ref() };
+                context.setDuration(0.16);
+                context.setAllowsImplicitAnimation(true);
+                view.setFrame(frame);
+                view.setAlphaValue(1.);
+            });
+            objc2_app_kit::NSAnimationContext::runAnimationGroup_completionHandler(&changes, None);
+        }
+    }
+
+    /// Drops the window frames not named in `keep`.
+    pub fn keep_window_frames(&mut self, keep: &[String]) {
+        // Not one being pressed (a window carried off mid-drag): it is still getting that drag, so it only goes clear.
+        for (key, view) in &self.frames {
+            if !keep.contains(key) && view.pressed() {
+                view.setAlphaValue(0.);
+            }
+        }
+        let gone = self.frames.iter().filter(|(key, view)| !keep.contains(key) && !view.pressed()).map(|(key, _)| key.clone()).collect::<Vec<_>>();
+        for key in gone {
+            if let Some(view) = self.frames.remove(&key) {
+                view.removeFromSuperview();
+            }
+            crate::popover::unembed(&self.frame_key(&key));
+        }
+    }
+
+    /// Where window frame `key`'s clickable items sit in the window (top-left origin), by their action.
+    pub fn frame_items(&self, key: &str) -> Vec<(u32, LogicalRect)> {
+        crate::popover::embed_items(&self.frame_key(key))
+    }
+
+    /// Puts the caret in window frame `key`'s text field (its address bar), all of it selected.
+    pub fn focus_frame_field(&self, key: &str) {
+        crate::popover::focus_embed(&self.frame_key(key), true);
+    }
+
+    /// Puts the caret in native chrome `key`'s text field (a space being renamed).
+    pub fn focus_bar_field(&self, key: &str) {
+        crate::popover::focus_embed(&self.bar_key(key), false);
+    }
+
+    /// How many clicks the last press released on a native item made: 2 for a double-click.
+    pub fn last_clicks(&self) -> isize {
+        crate::popover::last_clicks()
+    }
+
+    fn frame_key(&self, key: &str) -> String {
+        format!("frame:{}:{key}", self.window_no)
+    }
+
+    /// Shows `content` as tab `tab_id`'s new tab page, laid out `width` wide on `background` (sRGB with alpha);
+    /// it goes where `place_tab` puts the tab, like a page.
+    pub fn set_home(&mut self, tab_id: &str, width: f64, content: &crate::Node) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let container = match self.homes.get(tab_id) {
+            Some(container) => container.clone(),
+            None => {
+                let container = NSView::new(mtm);
+                container.setWantsLayer(true);
+                round_corners(&container, false);
+                container.setHidden(true);
+                // The title strips' material, as terminals have, under a view the page's controls fill.
+                let material = NSVisualEffectView::new(mtm);
+                material.setMaterial(NSVisualEffectMaterial::Sidebar);
+                material.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+                for child in [Retained::into_super(material), NSView::new(mtm)] {
+                    child.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+                    container.addSubview(&child);
+                }
+                self.homes.insert(tab_id.to_string(), container.clone());
+                if let Some(Some(frame)) = self.home_frames.get(tab_id).copied() {
+                    self.show_home(&container, frame);
+                }
+                container
+            }
+        };
+        if let Some(page) = container.subviews().lastObject() {
+            crate::popover::embed(self.window_no, tab_id, &page, width, true, content);
+        }
+    }
+
+    /// Shows `screen` as terminal tab `tab_id`'s page; it goes where `place_tab` puts the tab, like a new tab page.
+    /// A terminal outlives its window (a torn-off tab keeps its shell), so its screen moves into this one.
+    pub fn set_screen(&mut self, tab_id: &str, screen: &crate::TermSurface) {
+        let view = screen.view(tab_id);
+        if self.homes.get(tab_id).is_some_and(|home| *home == view) && self.owns(&view) {
+            return;
+        }
+        if !self.owns(&view) {
+            view.removeFromSuperview();
+        }
+        round_corners(&view, false);
+        view.setHidden(true);
+        self.homes.insert(tab_id.to_string(), view.clone());
+        if let Some(Some(frame)) = self.home_frames.get(tab_id).copied() {
+            self.show_home(&view, frame);
+        }
+    }
+
+    /// Whether `view` is in this window, or in none: a terminal's screen another window took over is that one's.
+    fn owns(&self, view: &NSView) -> bool {
+        view.window().is_none_or(|window| window.windowNumber() == self.window_no)
+    }
+
+    /// Drops the new tab pages of tabs not in `keep` (navigated away, closed, or in another space).
+    pub fn keep_homes(&mut self, keep: &[String]) {
+        let gone = self.homes.keys().filter(|id| !keep.contains(id)).cloned().collect::<Vec<_>>();
+        for id in gone {
+            if let Some(container) = self.homes.remove(&id).filter(|container| self.owns(container)) {
+                container.removeFromSuperview();
+            }
+            self.home_frames.remove(&id);
+            crate::popover::unembed(&id);
+        }
+    }
+
+    /// Puts the caret in tab `tab_id`'s new tab page search field.
+    pub fn focus_home(&self, tab_id: &str) {
+        crate::popover::focus_embed(tab_id, false);
+    }
+
+    /// Where native text field `field` sits in the window (top-left origin), for a list to hang from it.
+    pub fn field_frame(&self, field: u32) -> Option<LogicalRect> {
+        crate::popover::field_frame(field)
+    }
+
+    fn show_home(&mut self, container: &NSView, frame: NSRect) {
+        if container.frame() != frame {
+            container.setFrame(frame);
+        }
+        if container.isHidden() {
+            container.setHidden(false);
+            unmorph(container);
+        }
+        if unsafe { container.superview() }.is_none() {
+            self.insert_below_chrome(container);
+            // Inserted over every window's frame: `stack_tabs` puts it back under its own.
+            self.stacked.clear();
+        }
+    }
+
+    /// Shows `content` as native chrome `key` at `frame` (top-left origin), over the root view; on Liquid Glass
+    /// with corner `radius` when given. A `frame` 0 wide fits the content, ending at `frame.x`. Rebuilt only when the
+    /// content or size changes; returns the width it took.
+    /// Puts the window's close, minimize and zoom buttons in a row whose top-left is `at`, or in a column whose
+    /// top centre is `at`; returns the y where they end. Each frame, as AppKit lays them out again on resizes and
+    /// fullscreen. Left alone in fullscreen, where AppKit shows them in its own title bar.
+    pub fn place_traffic_lights(&self, at: (f64, f64), column: bool) -> f64 {
+        const GAP: f64 = 6.;
+        const SIZE: f64 = 14.;
+        let end = at.1 + if column { 3. * SIZE + 2. * GAP } else { SIZE };
+        let Some(window) = self.content.as_ref().and_then(|view| view.window()) else {
+            return end;
+        };
+        if window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            return end;
+        }
+        let buttons = [NSWindowButton::CloseButton, NSWindowButton::MiniaturizeButton, NSWindowButton::ZoomButton].map(|kind| window.standardWindowButton(kind));
+        let [Some(close), Some(minimize), Some(zoom)] = buttons else {
+            return end;
+        };
+        // The buttons' own view, and the container AppKit sizes to the title bar; they only take clicks inside it.
+        let Some(container) = (unsafe { close.superview() }).and_then(|row| unsafe { row.superview() }) else {
+            return end;
+        };
+        let size = close.frame().size;
+        let height = end + at.1;
+        let window_h = window.frame().size.height;
+        let frame = NSRect::new(NSPoint::new(0., window_h - height), NSSize::new(window.frame().size.width, height));
+        let mut moved = container.frame() != frame;
+        if moved {
+            container.setFrame(frame);
+        }
+        // AppKit's title bar is not flipped: y runs up from the container's foot.
+        let lights = [close, minimize, zoom];
+        for (index, button) in lights.iter().enumerate() {
+            let step = index as f64 * (if column { size.height } else { size.width } + GAP);
+            let origin = if column {
+                NSPoint::new(at.0 - size.width / 2., height - at.1 - size.height - step)
+            } else {
+                NSPoint::new(at.0 + step, height - at.1 - size.height)
+            };
+            if button.frame().origin != origin {
+                button.setFrameOrigin(origin);
+                moved = true;
+            }
+        }
+        if moved {
+            container.updateTrackingAreas();
+            lights.iter().for_each(|button| button.updateTrackingAreas());
+        }
+        end
+    }
+
+    pub fn set_bar(&mut self, key: &str, frame: LogicalRect, radius: Option<f64>, content: &crate::Node) -> f64 {
+        let (Some(mtm), Some(view)) = (MainThreadMarker::new(), self.content.clone()) else {
+            return frame.width;
+        };
+        let (placed, holder) = match self.bars.get(key) {
+            Some(bar) => bar.clone(),
+            None => {
+                let holder = NSView::new(mtm);
+                // Presses on its empty space go on to the root view beneath (the title bar's drag area).
+                let placed = crate::frame::NxPassView::new(mtm);
+                let inner = match radius {
+                    Some(radius) => {
+                        let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO);
+                        glass.setCornerRadius(radius);
+                        glass.setContentView(Some(&holder));
+                        Retained::into_super(glass)
+                    }
+                    None => holder.clone(),
+                };
+                inner.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+                placed.addSubview(&inner);
+                let placed = Retained::into_super(placed);
+                match &self.chrome {
+                    Some(chrome) => view.addSubview_positioned_relativeTo(&placed, NSWindowOrderingMode::Above, Some(chrome)),
+                    None => view.addSubview(&placed),
+                }
+                self.bars.insert(key.to_string(), (placed.clone(), holder.clone()));
+                (placed, holder)
+            }
+        };
+        let glass = placed.subviews().firstObject();
+        if let (Some(radius), Some(glass)) = (radius, glass.as_deref().and_then(|view| view.downcast_ref::<NSGlassEffectView>())) {
+            if glass.cornerRadius() != radius {
+                glass.setCornerRadius(radius);
+            }
+        }
+        let fit = frame.width <= 0.;
+        // A sized bar stretches to its frame, so moving or resizing it (a dragged card) rebuilds nothing.
+        let embedded = crate::popover::embed(self.window_no, &self.bar_key(key), &holder, frame.width.max(0.), !fit, content);
+        if let (crate::popover::Embedded::Rebuilt, false, Some(inner)) = (embedded, fit, holder.subviews().firstObject()) {
+            // Spacers fill the bar's height too (a dragged card centres its content), but content of a set height keeps it.
+            let bottom = inner.bottomAnchor().constraintEqualToAnchor(&holder.bottomAnchor());
+            bottom.setPriority(objc2_app_kit::NSLayoutPriorityDefaultHigh);
+            bottom.setActive(true);
+        }
+        let width = match holder.subviews().firstObject() {
+            Some(inner) if fit && embedded != crate::popover::Embedded::Same => inner.fittingSize().width,
+            _ if fit => placed.frame().size.width,
+            _ => frame.width,
+        };
+        let x = if fit { frame.x - width } else { frame.x };
+        let height = view.bounds().size.height;
+        let rect = NSRect::new(NSPoint::new(x, height - frame.y - frame.height), NSSize::new(width, frame.height));
+        if placed.frame() != rect {
+            placed.setFrame(rect);
+            if let Some(inner) = placed.subviews().firstObject() {
+                inner.setFrame(placed.bounds());
+            }
+        }
+        width
+    }
+
+    /// `set_bar` without glass: flush with the window on the sidebar material, a hairline down its trailing edge,
+    /// as a Mac sidebar sits.
+    pub fn set_sidebar(&mut self, key: &str, frame: LogicalRect, content: &crate::Node) -> f64 {
+        if let (false, Some(mtm), Some(view)) = (self.bars.contains_key(key), MainThreadMarker::new(), self.content.clone()) {
+            let side = NSVisualEffectView::new(mtm);
+            side.setMaterial(NSVisualEffectMaterial::Sidebar);
+            side.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+            let holder = NSView::new(mtm);
+            holder.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+            side.addSubview(&holder);
+            let line = NSBox::new(mtm);
+            line.setBoxType(NSBoxType::Separator);
+            line.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin | NSAutoresizingMaskOptions::ViewHeightSizable);
+            side.addSubview(&line);
+            side.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+            side.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(frame.width, frame.height)));
+            holder.setFrame(side.bounds());
+            line.setFrame(NSRect::new(NSPoint::new(frame.width - 1., 0.), NSSize::new(1., frame.height)));
+            // Presses on its empty space go on to the root view beneath, which moves the window.
+            let placed = crate::frame::NxPassView::new(mtm);
+            placed.addSubview(&side);
+            let placed = Retained::into_super(placed);
+            match &self.chrome {
+                Some(chrome) => view.addSubview_positioned_relativeTo(&placed, NSWindowOrderingMode::Above, Some(chrome)),
+                None => view.addSubview(&placed),
+            }
+            self.bars.insert(key.to_string(), (placed, holder));
+        }
+        self.set_bar(key, frame, None, content)
+    }
+
+    /// Arranges this window's reorder list `list` for a drag passing over it; see `popover::arrange_list`.
+    pub fn arrange_list(&self, list: u32, widths: &[f64], hide: Option<usize>, clear: Option<usize>, gap: Option<(usize, f64)>) {
+        if let Some(window) = self.content.as_ref().and_then(|view| view.window()) {
+            crate::popover::arrange_list(&window, list, widths, hide, clear, gap);
+        }
+    }
+
+    /// Fades native chrome `key` (placed with `set_bar`) to `alpha`.
+    pub fn set_bar_alpha(&self, key: &str, alpha: f64) {
+        if let Some((placed, _)) = self.bars.get(key).filter(|(placed, _)| placed.alphaValue() != alpha) {
+            placed.setAlphaValue(alpha);
+        }
+    }
+
+    /// Whether native chrome `key` is up.
+    pub fn has_bar(&self, key: &str) -> bool {
+        self.bars.contains_key(key)
+    }
+
+    /// Shows or hides native chrome `key` on a spring, growing out of its bottom centre (or shrinking back into it)
+    /// as it fades, as a panel opening from a control does. Hidden, it stays clear until shown again.
+    pub fn pop_bar(&self, key: &str, shown: bool) {
+        let Some((placed, _)) = self.bars.get(key) else {
+            return;
+        };
+        let Some(layer) = placed.layer() else {
+            return;
+        };
+        let frame = placed.frame();
+        // Its foot's centre, in the content's own coordinates (bottom-left origin), where its frame is.
+        let hidden = scaled_about(POP_SCALE, (frame.origin.x + frame.size.width / 2., frame.origin.y), placed, &layer);
+        let rest = scaled_about(1., (0., 0.), placed, &layer);
+        let (to, opacity) = if shown { (rest, 1.) } else { (hidden, 0.) };
+        // Turned around mid-flight, it goes on from where it is; shown from rest, it starts small and clear.
+        let flying = unsafe { layer.animationForKey(ns_string!("pop")) }.is_some();
+        let (from, from_opacity) = match unsafe { layer.presentationLayer() }.filter(|_| flying) {
+            Some(shown) => (shown.transform(), f64::from(shown.opacity())),
+            None if shown => (hidden, 0.),
+            None => (layer.transform(), f64::from(layer.opacity())),
+        };
+        layer.setTransform(to);
+        placed.setAlphaValue(opacity);
+        let grow = CASpringAnimation::animationWithKeyPath(Some(ns_string!("transform")));
+        grow.setStiffness(if shown { 320. } else { 420. });
+        grow.setDamping(if shown { 22. } else { 34. });
+        grow.setDuration(grow.settlingDuration());
+        let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+        fade.setDuration(if shown { 0.16 } else { 0.14 });
+        fade.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut })));
+        unsafe {
+            grow.setFromValue(Some(&NSValue::valueWithCATransform3D(from)));
+            grow.setToValue(Some(&NSValue::valueWithCATransform3D(to)));
+            fade.setFromValue(Some(&NSNumber::new_f64(from_opacity)));
+            fade.setToValue(Some(&NSNumber::new_f64(opacity)));
+        }
+        layer.addAnimation_forKey(&grow, Some(ns_string!("pop")));
+        layer.addAnimation_forKey(&fade, Some(ns_string!("pop-fade")));
+    }
+
+    /// Drops the native chrome not named in `keep`.
+    pub fn keep_bars(&mut self, keep: &[&str]) {
+        let gone = self.bars.keys().filter(|key| !keep.contains(&key.as_str())).cloned().collect::<Vec<_>>();
+        for key in gone {
+            if let Some((placed, _)) = self.bars.remove(&key) {
+                placed.removeFromSuperview();
+            }
+            crate::popover::unembed(&self.bar_key(&key));
+        }
+    }
+
+    /// Where native chrome `key`'s clickable items sit in the window (top-left origin), by their action.
+    pub fn bar_items(&self, key: &str) -> Vec<(u32, LogicalRect)> {
+        crate::popover::embed_items(&self.bar_key(key))
+    }
+
+    /// The pointer in this window's content (top-left origin), for a menu opened from native chrome.
+    pub fn pointer(&self) -> Option<(f64, f64)> {
+        let view = self.content.as_ref()?;
+        let at = view.window()?.mouseLocationOutsideOfEventStream();
+        let local = view.convertPoint_fromView(at, None);
+        Some((local.x, if view.isFlipped() { local.y } else { view.bounds().size.height - local.y }))
+    }
+
+    /// Puts `wallpaper` (an image file) under the whole window, filling it; empty, or one that won't load, shows
+    /// Liquid Glass over the desktop instead.
+    pub fn set_backdrop(&mut self, wallpaper: &str) {
+        let (Some(mtm), Some(content)) = (MainThreadMarker::new(), self.content.clone()) else {
+            return;
+        };
+        if self.backdrop.as_ref().is_some_and(|(_, shown)| shown == wallpaper) {
+            return;
+        }
+        if let Some((old, _)) = self.backdrop.take() {
+            old.removeFromSuperview();
+        }
+        let image = Some(wallpaper).filter(|path| !path.is_empty()).and_then(|path| NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path)));
+        let view = match image {
+            Some(image) => {
+                let view = NSView::new(mtm);
+                view.setWantsLayer(true);
+                if let Some(layer) = view.layer() {
+                    unsafe {
+                        layer.setContents(Some(&image));
+                        layer.setContentsGravity(kCAGravityResizeAspectFill);
+                    }
+                    layer.setMasksToBounds(true);
+                }
+                view
+            }
+            None => Retained::into_super(NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), NSRect::ZERO)),
+        };
+        view.setFrame(content.bounds());
+        view.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable);
+        content.addSubview_positioned_relativeTo(&view, NSWindowOrderingMode::Below, None);
+        self.backdrop = Some((view, wallpaper.to_string()));
+    }
+
+    /// Whether Shift is held now, for a native control whose click acts differently with it.
+    pub fn shift_held(&self) -> bool {
+        NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Shift)
+    }
+
+    /// Bars live among the new tab pages in the embedded surfaces, so their keys carry the window.
+    fn bar_key(&self, key: &str) -> String {
+        format!("bar:{}:{key}", self.window_no)
     }
 
     fn insert_below_chrome(&self, view: &NSView) {
@@ -1302,8 +2186,8 @@ impl Drop for MacEngine {
 impl WebEngine for MacEngine {
     fn attach(&mut self, ns_view: *mut c_void) -> anyhow::Result<()> {
         let chrome = unsafe { Retained::retain(ns_view as *mut NSView) }
-            .ok_or_else(|| anyhow::anyhow!("GPUI view pointer was null"))?;
-        let window = chrome.window().ok_or_else(|| anyhow::anyhow!("GPUI view has no window"))?;
+            .ok_or_else(|| anyhow::anyhow!("root view pointer was null"))?;
+        let window = chrome.window().ok_or_else(|| anyhow::anyhow!("root view has no window"))?;
         self.window_no = window.windowNumber();
         let events = self.events_tx.clone();
         with_window(self.window_no, |state| state.events = Some(events));
@@ -1313,7 +2197,6 @@ impl WebEngine for MacEngine {
         install_hit_proxy(&chrome);
         if let Some(mtm) = MainThreadMarker::new() {
             install_menu_bar(mtm);
-            track_mouse_moves(&chrome, mtm);
         }
         self.chrome = Some(chrome);
         self.content = Some(content);
@@ -1359,6 +2242,11 @@ impl WebEngine for MacEngine {
                     &key_world(mtm),
                     ns_string!("nxPasswords"),
                 );
+                view.configuration().userContentController().addScriptMessageHandlerWithReply_contentWorld_name(
+                    ProtocolObject::from_ref(&*delegate),
+                    &key_world(mtm),
+                    ns_string!("nxStore"),
+                );
                 add_key_script(&view.configuration().userContentController(), mtm);
                 // Extensions that load later add theirs to open pages themselves (`Extensions::load`).
                 add_connectable_script(&view, &self.extensions.connectable_patterns(), mtm);
@@ -1371,8 +2259,13 @@ impl WebEngine for MacEngine {
         if self.cookie_restore.remove(data_store_id) {
             self.begin_cookie_restore(data_store_id, &store);
         }
+        // A woken tab picks up its history and scroll position where it was suspended.
+        let restored = !adopted && self.saved_states.remove(tab_id).is_some_and(|state| {
+            unsafe { view.setInteractionState(Some(&state)) };
+            true
+        });
         // An adopted popup is already loading its page.
-        let held = adopted || self.held_loads.borrow_mut().get_mut(data_store_id).map(|loads| loads.push((view.clone(), url.to_string()))).is_some();
+        let held = restored || adopted || self.held_loads.borrow_mut().get_mut(data_store_id).map(|loads| loads.push((view.clone(), url.to_string()))).is_some();
         if !held {
             self.navigate(tab_id, url)?;
         }
@@ -1382,11 +2275,23 @@ impl WebEngine for MacEngine {
 
     fn close_tab(&mut self, tab_id: &str) {
         MUTED.with_borrow_mut(|muted| muted.remove(tab_id));
+        let state = self.saved_states.remove(tab_id).or_else(|| self.tabs.get(tab_id).and_then(|live| unsafe { live.view.interactionState() }));
+        let url = self.tabs.get(tab_id).and_then(|live| unsafe { live.view.URL() }).and_then(|url| url.absoluteString()).map(|url| ns_string(&url));
+        if let (Some(state), Some(url)) = (state, url) {
+            self.closed_states.push((url, state));
+            if self.closed_states.len() > 20 {
+                self.closed_states.remove(0);
+            }
+        }
+        self.hold_media.remove(tab_id);
         self.extensions.closed(tab_id);
         self.drop_view(tab_id);
     }
 
     fn suspend_tab(&mut self, tab_id: &str) {
+        if let Some(state) = self.tabs.get(tab_id).and_then(|live| unsafe { live.view.interactionState() }) {
+            self.saved_states.insert(tab_id.to_string(), state);
+        }
         self.hold_media.insert(tab_id.to_string());
         self.extensions.suspended(tab_id);
         self.drop_view(tab_id);
@@ -1410,6 +2315,25 @@ impl WebEngine for MacEngine {
     }
 
     fn place_tab(&mut self, tab_id: &str, bounds: Option<LogicalRect>) {
+        if self.homes.contains_key(tab_id) || !self.tabs.contains_key(tab_id) {
+            // A blank tab may still have a page behind its new tab page.
+            if let Some(live) = self.tabs.get(tab_id).filter(|live| !live.view.isHidden()) {
+                live.view.setHidden(true);
+            }
+            let height = self.content.as_ref().map_or(0., |content| content.bounds().size.height);
+            let frame = bounds.map(|bounds| {
+                NSRect::new(NSPoint::new(bounds.x, height - bounds.y - bounds.height.max(1.0)), NSSize::new(bounds.width.max(1.0), bounds.height.max(1.0)))
+            });
+            self.home_frames.insert(tab_id.to_string(), frame);
+            if let Some(container) = self.homes.get(tab_id).cloned().filter(|container| self.owns(container)) {
+                match frame {
+                    Some(frame) => self.show_home(&container, frame),
+                    None if !container.isHidden() => container.setHidden(true),
+                    None => {}
+                }
+            }
+            return;
+        }
         let Some(live) = self.tabs.get(tab_id).filter(|live| !in_fullscreen(&live.view)) else {
             return;
         };
@@ -1431,13 +2355,14 @@ impl WebEngine for MacEngine {
         let inserted = unsafe {
             if live.view.isHidden() {
                 live.view.setHidden(false);
+                unmorph(&live.view);
             }
             if live.view.frame() != frame {
                 live.view.setFrame(frame);
             }
             let detached = live.view.superview().is_none();
             if detached {
-                round_bottom_corners(&live.view);
+                round_corners(&live.view, false);
                 self.insert_below_chrome(&live.view);
             }
             detached
@@ -1550,16 +2475,16 @@ impl WebEngine for MacEngine {
             return;
         };
         PRIVATE_STORES.with_borrow_mut(|stores| stores.remove(data_store_id));
+        self.cookie_used.remove(data_store_id);
+        if let Some(dir) = &self.cookie_dir {
+            let _ = std::fs::remove_file(dir.join(format!("{data_store_id}.plist")));
+        }
         let Ok(uuid) = parse_uuid(data_store_id) else {
             return;
         };
         let block = RcBlock::new(|_error: *mut NSError| {});
         unsafe {
             WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(&uuid, &block, mtm);
-        }
-        self.cookie_used.remove(data_store_id);
-        if let Some(dir) = &self.cookie_dir {
-            let _ = std::fs::remove_file(dir.join(format!("{data_store_id}.plist")));
         }
     }
 
@@ -1577,6 +2502,7 @@ impl WebEngine for MacEngine {
 impl MacEngine {
     fn drop_view(&mut self, tab_id: &str) {
         if let Some(live) = self.tabs.remove(tab_id) {
+            EDITED.with_borrow_mut(|edited| edited.remove(&(Retained::as_ptr(&live.view) as usize)));
             for key in OBSERVED_KEYS {
                 unsafe { NSObject::removeObserver_forKeyPath(&live.view, &live.delegate, &NSString::from_str(key)) };
             }
@@ -1903,33 +2829,93 @@ fn unify_data_root(webkit: &std::path::Path) -> std::io::Result<()> {
 }
 
 /// The window's corner radius less the page inset in browser-ui, so the page's corners follow the window's.
-const PAGE_RADIUS: f64 = 9.0;
+const PAGE_RADIUS: f64 = 15.0;
 
-/// Rounds a page's bottom corners; the top ones meet the title bar and stay square.
-fn round_bottom_corners(view: &NSView) {
+/// Rounds a page's bottom corners, and its top ones too when it reaches up under the title strip (`all`); otherwise
+/// they meet the strip and stay square.
+fn round_corners(view: &NSView, all: bool) {
     view.setWantsLayer(true);
     let Some(layer) = view.layer() else {
         return;
     };
     // In a flipped layer (WKWebView draws top-down) the bottom is max Y.
-    let bottom = if layer.contentsAreFlipped() {
-        CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner
+    let (bottom, top) = if layer.contentsAreFlipped() {
+        (CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner, CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner)
     } else {
-        CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner
+        (CACornerMask::LayerMinXMinYCorner | CACornerMask::LayerMaxXMinYCorner, CACornerMask::LayerMinXMaxYCorner | CACornerMask::LayerMaxXMaxYCorner)
     };
+    let corners = if all { bottom | top } else { bottom };
+    // Runs every frame for every page; most frames change nothing.
+    if layer.maskedCorners() == corners && layer.masksToBounds() {
+        return;
+    }
     layer.setCornerRadius(PAGE_RADIUS);
-    layer.setMaskedCorners(bottom);
+    layer.setMaskedCorners(corners);
     layer.setMasksToBounds(true);
 }
+
+/// Drops what `MacEngine::morph_window` left on `view`'s layer: a window flown into the shelf is shown again.
+fn unmorph(view: &NSView) {
+    if let Some(layer) = view.layer() {
+        layer.removeAnimationForKey(ns_string!("morph"));
+        layer.removeAnimationForKey(ns_string!("morph-fade"));
+    }
+}
+
+/// How small a popped bar is when hidden.
+const POP_SCALE: f64 = 0.82;
+
+/// A scale of `view`'s `layer` about `point` (in its superview's coordinates): the layer turns about its anchor.
+fn scaled_about(scale: f64, point: (f64, f64), view: &NSView, layer: &CALayer) -> CATransform3D {
+    let (frame, anchor) = (view.frame(), layer.anchorPoint());
+    let pivot = (frame.origin.x + anchor.x * frame.size.width, frame.origin.y + anchor.y * frame.size.height);
+    CATransform3D {
+        m11: scale, m12: 0., m13: 0., m14: 0.,
+        m21: 0., m22: scale, m23: 0., m24: 0.,
+        m31: 0., m32: 0., m33: 1., m34: 0.,
+        m41: (1. - scale) * (point.0 - pivot.0),
+        m42: (1. - scale) * (point.1 - pivot.1),
+        m43: 0., m44: 1.,
+    }
+}
+
+/// How long a window takes to fly into the shelf, in seconds.
+const MORPH_IN: f64 = 0.2;
+const MORPH_OUT: f64 = 0.22;
+/// How small a minimized window gets as it fades, and how far of the way toward the shelf it drifts.
+const MORPH_SCALE: f64 = 0.92;
+const MORPH_DRIFT: f64 = 0.06;
 
 /// While WebKit runs element fullscreen it owns the view (in its own window); our layout must not move, hide or reparent it.
 fn in_fullscreen(view: &WKWebView) -> bool {
     (unsafe { view.fullscreenState() }) != WKFullscreenState::NotInFullscreen
 }
 
+/// Must match `browser_core::PRIVATE_STORE_PREFIX`; this crate does not depend on browser-core.
+const PRIVATE_PREFIX: &str = "private-";
+
+/// Stores with a session-cookie snapshot in `dir`; snapshots of private stores (left by older builds) are deleted.
+fn cookie_snapshots(dir: &Path) -> HashSet<String> {
+    let stems = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "plist"))
+        .filter_map(|path| Some((path.file_stem()?.to_str()?.to_string(), path)));
+    let mut kept = HashSet::new();
+    for (stem, path) in stems {
+        if stem.starts_with(PRIVATE_PREFIX) {
+            let _ = std::fs::remove_file(path);
+        } else {
+            kept.insert(stem);
+        }
+    }
+    kept
+}
+
 fn data_store(id: &str, mtm: MainThreadMarker) -> anyhow::Result<Retained<WKWebsiteDataStore>> {
-    // Must match `browser_core::PRIVATE_STORE_PREFIX`; this crate does not depend on browser-core.
-    if id.starts_with("private-") {
+    if id.starts_with(PRIVATE_PREFIX) {
         // One in-memory store per private profile, so its tabs share cookies; dropped with the profile.
         return Ok(PRIVATE_STORES.with_borrow_mut(|stores| {
             stores.entry(id.to_string()).or_insert_with(|| unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) }).clone()
@@ -1948,11 +2934,31 @@ fn install_shortcuts() -> Option<Retained<AnyObject>> {
     let block = RcBlock::new(move |event: std::ptr::NonNull<NSEvent>| -> *mut NSEvent {
         let event_ref = unsafe { event.as_ref() };
         let window = MainThreadMarker::new().and_then(|mtm| event_ref.window(mtm));
-        let Some(window_no) = window.map(|window| window.windowNumber()).filter(|&no| with_window(no, |state| state.events.is_some()) == Some(true)) else {
+        const ESCAPE: u16 = 53;
+        if let Some(window_no) = RECORDING.get() {
+            let flags = event_ref.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+            let keys = match event_ref.keyCode() {
+                ESCAPE => "escape".to_string(),
+                51 | 117 if !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control | NSEventModifierFlags::Option | NSEventModifierFlags::Shift) => "backspace".into(),
+                _ => combo(event_ref).unwrap_or_default(),
+            };
+            send_event(window_no, EngineEvent::RecordedKey(keys));
+            return std::ptr::null_mut();
+        }
+        // The settings window closes on Esc or ⌘W, like any macOS settings window.
+        if window.as_ref().is_some_and(|window| crate::popover::is_native_window(window))
+            && (event_ref.keyCode() == ESCAPE || combo(event_ref).as_deref() == Some("cmd-w"))
+        {
+            crate::popover::dismiss_window();
+            return std::ptr::null_mut();
+        }
+        // Keys in the command palette run its browser window's shortcuts, as they did when it was drawn inside it.
+        let in_panel = window.as_ref().and_then(|window| crate::popover::panel_owner(window));
+        let Some(window_no) = in_panel.or_else(|| window.map(|window| window.windowNumber())).filter(|&no| with_window(no, |state| state.events.is_some()) == Some(true)) else {
             return event.as_ptr();
         };
-        const ESCAPE: u16 = 53;
-        if event_ref.keyCode() == ESCAPE {
+        // The palette's own field takes Esc.
+        if event_ref.keyCode() == ESCAPE && in_panel.is_none() {
             send_event(window_no, EngineEvent::Shortcut(Shortcut::Dismiss));
         }
         let shortcut = bound(event_ref);
@@ -2019,7 +3025,7 @@ struct WindowState {
 }
 
 /// Queues `event` for window `window_no`'s UI and wakes it.
-fn send_event(window_no: isize, event: EngineEvent) {
+pub(crate) fn send_event(window_no: isize, event: EngineEvent) {
     with_window(window_no, |state| {
         if let Some(events) = &state.events {
             let _ = events.send(event);
@@ -2028,6 +3034,11 @@ fn send_event(window_no: isize, event: EngineEvent) {
             wake();
         }
     });
+}
+
+/// Whether `window_no` is a browser window (not a panel, sheet or settings window of ours).
+pub(crate) fn is_browser_window(window_no: isize) -> bool {
+    WINDOWS.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|windows| windows.get(&window_no).is_some_and(|state| state.events.is_some()))
 }
 
 /// Per browser window, by `windowNumber`.
@@ -2044,6 +3055,21 @@ fn over_page(state: &WindowState, point: NSPoint) -> Option<&PageHole> {
         return None;
     }
     state.holes.iter().rev().find(|hole| hole_contains(hole.rect, point))
+}
+
+/// Whether `point` (in `content`'s coordinates) lands on a browser window's native frame: its title strip or rims.
+fn on_frame(content: &NSView, point: NSPoint) -> bool {
+    let Some(parent) = (unsafe { content.superview() }) else {
+        return false;
+    };
+    let mut view = content.hitTest(content.convertPoint_toView(point, Some(&parent)));
+    while let Some(current) = view {
+        if current.downcast_ref::<crate::frame::NxFrameView>().is_some() {
+            return true;
+        }
+        view = unsafe { current.superview() };
+    }
+    false
 }
 
 fn hole_contains(rect: NSRect, point: NSPoint) -> bool {
@@ -2075,9 +3101,11 @@ fn install_page_clicks() -> Option<Retained<AnyObject>> {
             return event.as_ptr();
         }
         let point = content.convertPoint_fromView(event_ref.locationInWindow(), None);
+        // A press on a window's native frame (its title strip, its rims) is the frame's, not the page's.
+        let on_frame = on_frame(&content, point);
         with_window(window.windowNumber(), |state| {
             // The latest click wins: a page click still waiting for the UI tick would blur an address field opened since.
-            state.click = over_page(state, point).map(|hit| hit.tab_id.clone());
+            state.click = over_page(state, point).filter(|_| !on_frame).map(|hit| hit.tab_id.clone());
             if let Some(notify) = state.on_click.as_ref().filter(|_| state.click.is_some()) {
                 notify();
             }
@@ -2087,16 +3115,6 @@ fn install_page_clicks() -> Option<Retained<AnyObject>> {
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp, &block) };
     std::mem::forget(block);
     monitor
-}
-
-/// AppKit sends mouse-moved events only to the first responder, so once a page took focus GPUI saw no
-/// moves and its hover states (the window dock, buttons) went dead. A tracking area delivers them regardless.
-fn track_mouse_moves(chrome: &NSView, mtm: MainThreadMarker) {
-    let options = NSTrackingAreaOptions::MouseMoved | NSTrackingAreaOptions::ActiveAlways | NSTrackingAreaOptions::InVisibleRect;
-    let area = unsafe {
-        NSTrackingArea::initWithRect_options_owner_userInfo(mtm.alloc(), NSRect::ZERO, options, Some(chrome), None)
-    };
-    chrome.addTrackingArea(&area);
 }
 
 static CHROME_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
@@ -2128,13 +3146,18 @@ fn install_hit_proxy(chrome: &NSView) {
     }
 }
 
-/// The chrome takes file drags except over a page showing through it; GPUI handles them on the window.
+/// The chrome takes link drags except over a page showing through it.
 extern "C-unwind" fn drag_hit_test(this: &AnyObject, _cmd: Sel, point: *mut NSPoint, _types: *mut AnyObject) -> *mut AnyObject {
     let view = unsafe { &*std::ptr::from_ref(this).cast::<NSView>() };
     let (Some(window), Some(point)) = (view.window(), unsafe { point.as_ref() }) else {
         return std::ptr::null_mut();
     };
-    if !hole_contains(view.frame(), *point) || with_window(window.windowNumber(), |state| over_page(state, *point).is_some()) == Some(true) {
+    if !hole_contains(view.frame(), *point) {
+        return std::ptr::null_mut();
+    }
+    // Over a window's title strip a link drag is the chrome's (it opens a gap in the tab row), page or not.
+    let strip = unsafe { view.superview() }.is_some_and(|content| on_frame(&content, *point));
+    if !strip && with_window(window.windowNumber(), |state| over_page(state, *point).is_some()) == Some(true) {
         return std::ptr::null_mut();
     }
     std::ptr::from_ref(this).cast_mut()
@@ -2150,7 +3173,7 @@ fn dragged_link(this: &AnyObject, info: *mut AnyObject) -> Option<(isize, String
     let window = drag_window(this)?;
     let content = window.contentView()?;
     let pasteboard: Retained<NSPasteboard> = unsafe { msg_send![info, draggingPasteboard] };
-    // Files keep going to GPUI's window handlers.
+    // Files go to whatever takes them beneath (a page or a terminal).
     if pasteboard.types().is_some_and(|types| types.containsObject(ns_string!("public.file-url"))) {
         return None;
     }
@@ -2213,7 +3236,9 @@ extern "C-unwind" fn drag_conclude(this: &AnyObject, _cmd: Sel, info: *mut AnyOb
 extern "C-unwind" fn hit_test(this: &AnyObject, _cmd: Sel, point: NSPoint) -> *mut AnyObject {
     let view = unsafe { &*std::ptr::from_ref(this).cast::<NSView>() };
     if let Some(window) = view.window() {
-        if with_window(window.windowNumber(), |state| over_page(state, point).is_some()) == Some(true) {
+        // Over a window (page and frame) or its resize rims, the native views beneath take the press.
+        let beneath = |state: &mut WindowState| !state.modal && (over_page(state, point).is_some() || state.grabs.iter().any(|rect| hole_contains(*rect, point)));
+        if with_window(window.windowNumber(), beneath) == Some(true) {
             return std::ptr::null_mut();
         }
     }
@@ -2221,7 +3246,7 @@ extern "C-unwind" fn hit_test(this: &AnyObject, _cmd: Sel, point: NSPoint) -> *m
     result
 }
 
-/// AppKit offers Cmd-key combos to every view, so GPUI took Cmd+Z/C/V/D… even while a page had focus.
+/// AppKit offers Cmd-key combos to every view, so the chrome took Cmd+Z/C/V/D… even while a page had focus.
 /// While a page is focused they go to the page (and the Edit menu) instead.
 extern "C-unwind" fn key_equivalent(this: &AnyObject, _cmd: Sel, event: &NSEvent) -> Bool {
     if crate::extensions::perform_command(event) {
@@ -2252,7 +3277,7 @@ fn page_has_focus(event: &NSEvent) -> bool {
     false
 }
 
-/// The event's keys in gpui keystroke form (`ctrl-alt-cmd-shift-key`); None without Cmd or Ctrl,
+/// The event's keys in keystroke form (`ctrl-alt-cmd-shift-key`); None without Cmd or Ctrl,
 /// so plain typing never reaches the keymap.
 fn combo(event: &NSEvent) -> Option<String> {
     let flags = event.modifierFlags();
@@ -2269,7 +3294,7 @@ fn combo(event: &NSEvent) -> Option<String> {
         36 => "enter".into(),
         49 => "space".into(),
         51 => "backspace".into(),
-        // Unshifted, as gpui names keys: Shift+[ is `shift-[`, not `{`.
+        // Unshifted: Shift+[ is `shift-[`, not `{`.
         _ => ns_string(&*event.charactersByApplyingModifiers(NSEventModifierFlags::empty())?).to_lowercase(),
     };
     let mut out = String::new();
@@ -2296,6 +3321,13 @@ fn bound(event: &NSEvent) -> Option<Shortcut> {
 const KEY_FALLBACK_JS: &str = r#"addEventListener('keydown', (e) => {
   if (!e.metaKey && !e.ctrlKey) return;
   setTimeout(() => { if (!e.defaultPrevented) webkit.messageHandlers.nxShortcut.postMessage(''); }, 0);
+}, true);"#;
+
+/// Reports the first typing in a frame, so the tab isn't suspended with the text in it.
+const EDIT_WATCH_JS: &str = r#"addEventListener('input', (e) => {
+  if (!e.isTrusted || window.__nxEdited) return;
+  window.__nxEdited = true;
+  webkit.messageHandlers.nxShortcut.postMessage('edited');
 }, true);"#;
 
 fn key_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
@@ -2334,6 +3366,16 @@ fn add_key_script(controller: &WKUserContentController, mtm: MainThreadMarker) {
             &key_world(mtm),
         )
     };
+    // Every frame, for typing in embedded editors.
+    let edits = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(EDIT_WATCH_JS),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+            &key_world(mtm),
+        )
+    };
     // Every frame: sign-in forms often live in iframes. Fills stay per frame, as replies go back to the asker.
     let passwords = unsafe {
         WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
@@ -2344,9 +3386,20 @@ fn add_key_script(controller: &WKUserContentController, mtm: MainThreadMarker) {
             &key_world(mtm),
         )
     };
+    let store = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(include_str!("store.js")),
+            WKUserScriptInjectionTime::AtDocumentEnd,
+            true,
+            &key_world(mtm),
+        )
+    };
     unsafe {
         controller.addUserScript(&script);
+        controller.addUserScript(&edits);
         controller.addUserScript(&passwords);
+        controller.addUserScript(&store);
     }
 }
 
@@ -2396,10 +3449,22 @@ define_class!(
                 send_event(window_no, EngineEvent::Shortcut(binding.action));
             }
         }
+
+        /// A `show_menu` item, whose tag is its index there.
+        #[unsafe(method(pickContextItem:))]
+        fn pick_context_item(&self, item: &NSMenuItem) {
+            if let Ok(index) = usize::try_from(item.tag()) {
+                send_event(CONTEXT_MENU_WINDOW.get(), EngineEvent::MenuPick(index));
+            }
+        }
     }
 );
 
 thread_local! {
+    /// The window recording a shortcut (`MacEngine::record_keys`), which gets every key press meanwhile.
+    static RECORDING: Cell<Option<isize>> = const { Cell::new(None) };
+    /// The window whose `show_menu` menu is up.
+    static CONTEXT_MENU_WINDOW: Cell<isize> = const { Cell::new(0) };
     /// Menu items hold their target weakly.
     static MENU_TARGET: Retained<NxShortcutMenuTarget> = {
         let this = NxShortcutMenuTarget::alloc(MainThreadMarker::new().expect("menus are built on the main thread")).set_ivars(());
@@ -2407,10 +3472,9 @@ thread_local! {
     };
 }
 
-/// GPUI sets no menu bar, and WebKit's copy/paste/undo/select-all only run as Edit menu actions,
-/// so pages never got them. Edit items have no target: they go to whatever has focus.
+/// The menu bar. WebKit's copy/paste/undo/select-all only run as Edit menu actions; Edit items have no target, so
+/// they go to whatever has focus.
 fn install_menu_bar(mtm: MainThreadMarker) {
-    defuse_gpui_menu_handlers();
     let app = NSApplication::sharedApplication(mtm);
     let main = app.mainMenu().unwrap_or_else(|| {
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!(""));
@@ -2504,7 +3568,7 @@ fn refresh_menu_keys(mtm: MainThreadMarker) {
     }
 }
 
-/// A gpui keystroke (`ctrl-cmd-shift-left`) as an AppKit key equivalent; empty for keys a menu can't show.
+/// A keystroke (`ctrl-cmd-shift-left`) as an AppKit key equivalent; empty for keys a menu can't show.
 fn menu_keys(keys: &str) -> (String, NSEventModifierFlags) {
     let (mut rest, mut mask) = (keys, NSEventModifierFlags::empty());
     let prefixes = [
@@ -2530,30 +3594,6 @@ fn menu_keys(keys: &str) -> (String, NSEventModifierFlags) {
         _ => return (String::new(), NSEventModifierFlags::empty()),
     };
     (key.to_string(), mask)
-}
-
-/// GPUI's app delegate answers `validateMenuItem:` and the edit actions by looking the item's tag up in
-/// its own menu actions, and on a miss locks its platform mutex a second time: a deadlock. We set no
-/// GPUI menus, so it always misses, and the app froze whenever our Edit menu landed on the delegate
-/// (focus outside a web view, or macOS validating the menu bar in the background). Here they disable
-/// the item and do nothing, which is all GPUI could have done for them.
-fn defuse_gpui_menu_handlers() {
-    extern "C-unwind" fn disabled(_: &AnyObject, _: Sel, _: *mut AnyObject) -> Bool {
-        Bool::NO
-    }
-    extern "C-unwind" fn ignore(_: &AnyObject, _: Sel, _: *mut AnyObject) {}
-    let Some(class) = AnyClass::get(c"GPUIApplicationDelegate") else {
-        return;
-    };
-    let class = std::ptr::from_ref(class).cast_mut();
-    unsafe {
-        let disabled: objc2::runtime::Imp = std::mem::transmute(disabled as extern "C-unwind" fn(_, _, _) -> _);
-        objc2::ffi::class_replaceMethod(class, sel!(validateMenuItem:), disabled, c"c@:@".as_ptr());
-        let ignore: objc2::runtime::Imp = std::mem::transmute(ignore as extern "C-unwind" fn(_, _, _));
-        for action in [sel!(cut:), sel!(copy:), sel!(paste:), sel!(selectAll:), sel!(undo:), sel!(redo:), sel!(handleGPUIMenuItem:)] {
-            objc2::ffi::class_replaceMethod(class, action, ignore, c"v@:@".as_ptr());
-        }
-    }
 }
 
 fn menu_item(mtm: MainThreadMarker, title: &str, action: Sel, key: &str, shift: bool) -> Retained<NSMenuItem> {
@@ -2642,6 +3682,21 @@ mod tests {
         super::write_session_cookies(&path, &cookies("keep=1; Path=/; Max-Age=3600"));
         assert!(!path.exists());
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn private_cookie_snapshots_are_deleted_not_restored() {
+        let dir = std::env::temp_dir().join(format!("nx-snapshots-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let store = uuid::Uuid::new_v4().to_string();
+        let private = format!("{}{}", super::PRIVATE_PREFIX, uuid::Uuid::new_v4());
+        for name in [&store, &private] {
+            fs::write(dir.join(format!("{name}.plist")), "x").unwrap();
+        }
+        assert_eq!(super::cookie_snapshots(&dir), std::collections::HashSet::from([store.clone()]));
+        assert!(dir.join(format!("{store}.plist")).exists());
+        assert!(!dir.join(format!("{private}.plist")).exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn read_via(dir: &std::path::Path, store: &str) -> String {

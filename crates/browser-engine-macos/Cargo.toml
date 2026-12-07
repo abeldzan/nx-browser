@@ -8,6 +8,8 @@ license.workspace = true
 anyhow = { workspace = true }
 block2 = "0.6"
 browser-engine = { path = "../browser-engine" }
+browser-extensions = { path = "../browser-extensions" }
+dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "block2",
@@ -18,6 +20,49 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSDraggingItem",
     "NSDraggingSession",
     "NSEvent",
+    "NSAnimation",
+    "NSAnimationContext",
+    "NSTextView",
+    "NSGlassEffectView",
+    "NSVisualEffectView",
+    "NSStepper",
+    "NSPopUpButton",
+    "NSComboBox",
+    "NSSecureTextField",
+    "NSActionCell",
+    "NSTextFieldCell",
+    "NSImageCell",
+    "NSButtonCell",
+    "NSCell",
+    "NSFontDescriptor",
+    "NSParagraphStyle",
+    "NSUserInterfaceLayout",
+    "NSText",
+    "NSTextField",
+    "NSSwitch",
+    "NSStackView",
+    "NSClipView",
+    "NSScrollView",
+    "NSScroller",
+    "NSProgressIndicator",
+    "NSLayoutAnchor",
+    "NSLayoutConstraint",
+    "NSImageView",
+    "NSControl",
+    "NSColor",
+    "NSColorList",
+    "NSCursor",
+    "NSAlert",
+    "NSButton",
+    "NSBox",
+    "NSBezierPath",
+    "NSFont",
+    "NSFontManager",
+    "NSRunningApplication",
+    "NSAttributedString",
+    "NSStringDrawing",
+    "NSTextInputClient",
+    "NSTextInputContext",
     "NSGraphics",
     "NSGraphicsContext",
     "NSImage",
@@ -45,7 +90,7 @@ objc2-core-foundation = "0.3"
 objc2-core-graphics = { version = "0.3", features = ["CGColor", "CGPath"] }
 objc2-foundation = "0.3"
 objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "block2", "LAContext", "LAError"] }
-objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAShapeLayer", "CATransaction"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CAShapeLayer", "CATransaction", "CAGradientLayer", "CAAnimation", "CABase", "CAMediaTiming", "CAMediaTimingFunction", "CATransform3D"] }
 # Only for the `SecTrust` type, so WebKit can be handed a certificate the user chose to accept.
 objc2-security = { version = "0.3", default-features = false, features = ["std", "objc2", "SecTrust"] }
 objc2-web-kit = "0.3"

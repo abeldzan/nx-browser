@@ -6,7 +6,7 @@ use anyhow::{bail, Context};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use tokio::task::JoinHandle;
+use std::thread::JoinHandle;
 
 const LATEST: &str = "https://api.github.com/repos/abeldzan/nx-browser/releases/latest";
 const ASSET: &str = "NxBrowser.dmg";
@@ -34,7 +34,7 @@ pub fn installed_bundle() -> Option<PathBuf> {
 
 /// The latest release when it is newer than this build.
 pub fn check() -> JoinHandle<anyhow::Result<Option<Release>>> {
-    crate::download::runtime().spawn_blocking(|| {
+    std::thread::spawn(|| {
         let response = ureq::get(LATEST)
             .set("User-Agent", &format!("NxBrowser/{VERSION}"))
             .set("Accept", "application/vnd.github+json")
@@ -86,7 +86,7 @@ pub fn clear_staging() {
 
 /// Downloads, checks and unpacks `release` into the caches folder; returns the staged `.app`.
 pub fn prepare(release: Release) -> JoinHandle<anyhow::Result<PathBuf>> {
-    crate::download::runtime().spawn_blocking(move || {
+    std::thread::spawn(move || {
         let bundle = installed_bundle().context("Not running from an app bundle")?;
         let folder = bundle.parent().context("App bundle has no folder")?;
         let probe = folder.join(".nxbrowser-update-probe");
@@ -111,23 +111,25 @@ fn stage(release: &Release, dir: &Path) -> anyhow::Result<PathBuf> {
     // A DMG of a browser is tens of MB; 1 GB stops a runaway reply from filling the disk.
     std::io::copy(&mut response.into_reader().take(1 << 30), &mut std::fs::File::create(&dmg)?).context("Couldn't download the update")?;
     if let Some(expected) = &release.sha256 {
-        let sum = run(Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(&dmg))?;
+        let sum = run(Command::new("/usr/bin/shasum").args(["-a", "256"]).arg(&dmg)).context("Couldn't check the downloaded update")?;
         if sum.split_whitespace().next() != Some(expected.as_str()) {
             bail!("The downloaded update is damaged (checksum mismatch)");
         }
     }
 
     let mount = dir.join("mount");
-    run(Command::new("/usr/bin/hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(&mount).arg(&dmg))?;
+    run(Command::new("/usr/bin/hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(&mount).arg(&dmg))
+        .context("Couldn't open the downloaded update")?;
     let app = dir.join("NxBrowser.app");
     let copied = run(Command::new("/usr/bin/ditto").arg(mount.join("NxBrowser.app")).arg(&app));
     let _ = run(Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(&mount));
-    copied?;
+    copied.context("Couldn't unpack the downloaded update")?;
     let _ = std::fs::remove_file(&dmg);
 
     let plist = app.join("Contents/Info.plist");
     let read = |key: &str| run(Command::new("/usr/libexec/PlistBuddy").arg("-c").arg(format!("Print {key}")).arg(&plist)).map(|v| v.trim().to_string());
-    if read("CFBundleIdentifier")? != BUNDLE_ID || read("CFBundleShortVersionString")? != release.version {
+    let damaged = || format!("The downloaded update isn't NxBrowser {}", release.version);
+    if read("CFBundleIdentifier").with_context(damaged)? != BUNDLE_ID || read("CFBundleShortVersionString").with_context(damaged)? != release.version {
         bail!("The downloaded update isn't NxBrowser {}", release.version);
     }
     run(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app)).context("The downloaded update's signature is broken")?;

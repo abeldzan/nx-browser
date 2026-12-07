@@ -11,10 +11,10 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 
 ## Sprint 1 — foundation
 
-- [x] Rust workspace with GPUI
-- [x] GPUI window with toolbar and content region
-- [x] WKWebView embedded in the GPUI window
-- [x] WebView bounds follow GPUI layout
+- [x] Rust workspace with a native AppKit interface (first built on GPUI, since replaced)
+- [x] Window with toolbar and content region
+- [x] WKWebView embedded in the window
+- [x] WebView bounds follow the layout
 - [x] URL bar, back, forward, refresh
 - [x] Page title and loading state
 - [x] Keyboard focus, scrolling, text selection, and resize path
@@ -42,14 +42,19 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 - [x] WebKit runs backgrounds (MV2/MV3), content scripts, popups, options pages and the `chrome.*`/`browser.*` APIs
 - [x] One extension controller per profile, so extension storage stays per profile
 - [x] Tabs and the browser window exposed to extensions (`tabs`, `windows`, `activeTab`, `action` badges)
-- [x] Install from the Chrome Web Store (store page button, pasted link or id) and Load unpacked
+- [x] Install from the Chrome Web Store (the listing's own button, relabelled "Add to NxBrowser"; pasted link or id) and Load unpacked
 - [x] Popups open as a native popover under the clicked button, sized by WebKit to the page; options pages and side panels open as floating windows
-- [x] Pin extensions to the title bar
+- [x] Pin extensions to the sidebar
 - [x] Example extension
 - [x] Suspended tabs stay listed to extensions; `tabs.captureVisibleTab`; manifest `commands` shortcuts; prompted permission grants saved across launches
-- [x] Store extensions get a polyfill that defines `Symbol.dispose`/`Symbol.asyncDispose` (missing in this WebKit, needed by `using`), keeps the service worker alive while an extension page is open, and swaps `WebSocket` in service workers for one that fails at once: WebKit runs them on the main thread, where `new WebSocket()` deadlocks the extension's process (Bitwarden's login froze on it)
-- [ ] WebSockets from extension service workers (live sync such as Bitwarden's SignalR falls back to periodic sync)
-- [ ] Context menus (`chrome.contextMenus`), runtime `action.setIcon`/`setTitle`/`disable`, and `openPanelOnActionClick: false` (a side-panel button never fires `action.onClicked`)
+- [x] Store extensions get a polyfill that defines `Symbol.dispose`/`Symbol.asyncDispose` (missing in this WebKit, needed by `using`), keeps the service worker alive while an extension page is open, and moves `WebSocket` in service workers into the hidden keep-alive page: WebKit runs workers on the main thread, where their own `new WebSocket()` deadlocks the extension's process (Bitwarden's login froze on it)
+- [x] WebSockets from extension service workers, run in the hidden keep-alive page and tunnelled over a port
+- [x] Runtime `action.setIcon` and `action.disable` on the title bar buttons
+- [x] Native messaging (`runtime.sendNativeMessage`/`connectNative`) through Chrome's host manifests; `chrome.downloads.download` through the same bridge into the app
+- [x] Stubs for the Chrome namespaces WebKit lacks (bookmarks, history, sessions, tts, browsingData, proxy…), only for extensions that ask for them
+- [x] `bookmarks`, `history`, `topSites`, `sessions.getRecentlyClosed` and `downloads.search` read the browser's own data, of the extension's profile only and only with the matching permission; changes still fail
+- [x] Extension new tab pages (`chrome_url_overrides.newtab`); `.crx` installs from disk (under an id from their path: the header id is unverified)
+- [x] Action button right-click menu (`contexts: ["action"]`), `setTitle` tooltips, and `openPanelOnActionClick` (a side-panel button fires `action.onClicked`; the panel opens when the extension asked for it or doesn't listen)
 
 ## Phase 5 — performance
 
@@ -89,7 +94,7 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 
 ## Verification
 
-Proven by `cargo test -p browser-core -p browser-extensions` (17 tests) and `cargo run -p nxbrowser -- --self-test` (`SELFTEST OK`):
+Proven by `cargo test --workspace` and `cargo run -p nxbrowser -- --self-test` (`SELFTEST OK`):
 
 - Two profiles on the same origin keep separate `localStorage` (`A` vs `B`) in the same process, via distinct `WKWebsiteDataStore` identifiers.
 - JavaScript evaluation returns `2`.
