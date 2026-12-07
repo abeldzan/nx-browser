@@ -382,8 +382,9 @@ impl NxFrameView {
     }
 
     /// Whether a press on it is under way: it still gets the rest of that drag, so it must not be dropped yet.
+    /// A press whose release AppKit never delivered (the view left its window mid-drag) ends with the button.
     pub(crate) fn pressed(&self) -> bool {
-        self.ivars().press.get().is_some()
+        self.ivars().press.get().is_some() && mouse_held()
     }
 
     fn report(&self, event: &NSEvent, phase: Phase, edges: u8) {
@@ -397,6 +398,11 @@ impl NxFrameView {
         let key = self.ivars().key.clone();
         crate::webkit::send_event(self.ivars().window_no, EngineEvent::WindowGesture { key, phase, x, y, edges, shift });
     }
+}
+
+/// Whether the left mouse button is down right now, whatever events are still on their way.
+pub fn mouse_held() -> bool {
+    NSEvent::pressedMouseButtons() & 1 != 0
 }
 
 fn inset(rect: NSRect, by: f64) -> NSRect {

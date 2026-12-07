@@ -42,7 +42,7 @@ Checked items are implemented in this repository. The spec stays in `plan.md`.
 - [x] WebKit runs backgrounds (MV2/MV3), content scripts, popups, options pages and the `chrome.*`/`browser.*` APIs
 - [x] One extension controller per profile, so extension storage stays per profile
 - [x] Tabs and the browser window exposed to extensions (`tabs`, `windows`, `activeTab`, `action` badges)
-- [x] Install from the Chrome Web Store (store page button, pasted link or id) and Load unpacked
+- [x] Install from the Chrome Web Store (the listing's own button, relabelled "Add to NxBrowser"; pasted link or id) and Load unpacked
 - [x] Popups open as a native popover under the clicked button, sized by WebKit to the page; options pages and side panels open as floating windows
 - [x] Pin extensions to the sidebar
 - [x] Example extension

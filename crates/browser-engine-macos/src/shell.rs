@@ -29,6 +29,8 @@ pub trait AppHost {
     fn open_urls(&self, urls: Vec<String>);
     /// A Dock click; `visible` when a window is on screen.
     fn reopen(&self, visible: bool);
+    /// Quit was chosen (⌘Q, the menu, an update restart); false keeps the app running.
+    fn should_quit(&self) -> bool;
 }
 
 /// What a browser window tells its owner. Each call comes from AppKit with nothing of the owner's borrowed.
@@ -82,6 +84,13 @@ define_class!(
             true
         }
 
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> objc2_app_kit::NSApplicationTerminateReply {
+            let mut quit = true;
+            with_app(|app| quit = app.host.should_quit());
+            if quit { objc2_app_kit::NSApplicationTerminateReply::TerminateNow } else { objc2_app_kit::NSApplicationTerminateReply::TerminateCancel }
+        }
+
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
             // The process was staying in the Dock with no window, and a Dock click had nothing to focus.
@@ -110,6 +119,25 @@ pub fn run(host: Box<dyn AppHost>, quit_when_empty: bool) {
     std::mem::forget(delegate);
     watch_shift();
     app.run();
+}
+
+/// System Settings ▸ Accessibility ▸ Display ▸ Reduce motion.
+pub fn system_reduce_motion() -> bool {
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    unsafe { msg_send![&*workspace, accessibilityDisplayShouldReduceMotion] }
+}
+
+/// A blocking app-modal alert with `ok` as the default button and Cancel; true when `ok` was chosen.
+pub fn confirm_alert(message: &str, info: &str, ok: &str) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return true;
+    };
+    let alert = objc2_app_kit::NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(message));
+    alert.setInformativeText(&NSString::from_str(info));
+    alert.addButtonWithTitle(&NSString::from_str(ok));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
 }
 
 pub fn quit() {

@@ -95,7 +95,8 @@
     PermissionLevel: names,
   });
 
-  // Side panels open as their own window, via a tab at the panel page. Only for extensions without a
+  // Side panels open as a docked window, via a `tabs.create` of the panel page marked with the engine's `PANEL_REQUEST`
+  // (the page may come from `setOptions` alone, as Claude's per-tab one does). Only for extensions without a
   // popup (Kluff calls `sidePanel` unguarded): ones with a popup take `sidePanel` as a cue to move their
   // UI into a panel we can't attach, and Phantom then clears its popup and reopens it by script.
   const manifest = chrome.runtime && chrome.runtime.getManifest ? chrome.runtime.getManifest() : {};
@@ -105,7 +106,7 @@
   const panelPath = () => panelOptions.path || (manifest.side_panel && manifest.side_panel.default_path) || "";
   const openPanel = method(() => {
     const path = panelPath();
-    if (path && chrome.tabs && chrome.tabs.create) return chrome.tabs.create({ url: chrome.runtime.getURL(path) }).then(() => undefined);
+    if (path && chrome.tabs && chrome.tabs.create) return chrome.tabs.create({ url: `nxbrowser://side-panel#${chrome.runtime.getURL(path)}` }).then(() => undefined);
   });
   if (!hasPopup) define(chrome, "sidePanel", {
     setPanelBehavior: method((behavior) => {
@@ -664,6 +665,11 @@
       },
     });
   }
+
+  // Events WebKit's `webNavigation` lacks. Tag Assistant's background listens to `onCreatedNavigationTarget` at startup
+  // through its own alias of `chrome`, past `patch_pages`; this namespace object takes new properties, so they go on it.
+  // shortcut: they never fire; needs the engine to track which tab opened which before a new tab can be reported.
+  for (const name of ["onCreatedNavigationTarget", "onHistoryStateUpdated", "onReferenceFragmentUpdated", "onTabReplaced"]) define(chrome.webNavigation, name, event());
 
   define(chrome, "debugger", {
     attach: unsupported("chrome.debugger"),

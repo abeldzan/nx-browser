@@ -58,8 +58,16 @@ pub enum EngineEvent {
         kind: String,
         request: u64,
     },
+    /// The Chrome Web Store listing's button asks where store extension `id` stands, or (`install`) was clicked; the
+    /// page waits for `answer_script(request, ..)` with `"available"`, `"installing"` or `"installed"`. `id` comes from
+    /// the tab's address, not the page.
+    StoreButton {
+        id: String,
+        install: bool,
+        request: u64,
+    },
     /// A message from the password script in a page frame (JSON with a `kind`); the page waits for
-    /// `answer_passwords(request, ..)`. `origin` comes from WebKit, not the page.
+    /// `answer_script(request, ..)`. `origin` comes from WebKit, not the page.
     Passwords {
         tab_id: String,
         origin: String,
@@ -155,6 +163,12 @@ pub enum EngineEvent {
     /// ⌥-clicked link, to show in a floating preview over its page.
     Peek {
         url: String,
+    },
+    /// ⌘- or middle-clicked link from tab `from`'s page; `background` unless ⇧ was held too.
+    OpenLink {
+        url: String,
+        from: String,
+        background: bool,
     },
     Audio {
         tab_id: String,

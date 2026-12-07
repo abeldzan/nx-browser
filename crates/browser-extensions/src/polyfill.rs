@@ -54,10 +54,34 @@ pub fn patch_missing_apis(dir: &Path) -> anyhow::Result<()> {
 
 /// Copies a folder the user picked into `dest` and patches the copy, so unpacked extensions get the
 /// polyfill too without their files being rewritten. Replaces what was there, so a rebuild shows up on reload.
+/// Skipped when nothing in `src` changed since the last copy by this version, so launch doesn't recopy every time.
 pub fn patch_unpacked_copy(src: &Path, dest: &Path) -> anyhow::Result<()> {
+    let stamp = dest.join(".nxbrowser-copy");
+    let copied = stamp.metadata().and_then(|meta| meta.modified()).ok().filter(|_| std::fs::read_to_string(&stamp).ok().as_deref() == Some(env!("CARGO_PKG_VERSION")));
+    if copied.is_some_and(|copied| newest_change(src).is_some_and(|newest| newest <= copied)) {
+        return Ok(());
+    }
     let _ = std::fs::remove_dir_all(dest);
     copy_dir(src, dest)?;
-    patch_missing_apis(dest)
+    patch_missing_apis(dest)?;
+    std::fs::write(stamp, env!("CARGO_PKG_VERSION"))?;
+    Ok(())
+}
+
+/// The latest modification time of anything under `dir` (folders too, so a deleted file counts).
+fn newest_change(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut newest = dir.metadata().and_then(|meta| meta.modified()).ok()?;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let Ok(kind) = entry.file_type() else { continue };
+        let when = if kind.is_dir() && !skipped(&entry.file_name()) { newest_change(&entry.path()) } else { entry.metadata().and_then(|meta| meta.modified()).ok() };
+        newest = newest.max(when.unwrap_or(newest));
+    }
+    Some(newest)
+}
+
+/// Version control folders: never part of an extension, and large.
+fn skipped(name: &std::ffi::OsStr) -> bool {
+    name == ".git" || name == ".hg" || name == ".svn"
 }
 
 /// Symlinked folders are skipped (one pointing up would recurse forever); symlinked files are copied.
@@ -65,6 +89,9 @@ fn copy_dir(src: &Path, dest: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dest)?;
     for entry in std::fs::read_dir(src)?.flatten() {
         let (from, to) = (entry.path(), dest.join(entry.file_name()));
+        if entry.file_type()?.is_dir() && skipped(&entry.file_name()) {
+            continue;
+        }
         if entry.file_type()?.is_dir() {
             copy_dir(&from, &to)?;
         } else if from.is_file() {
@@ -240,6 +267,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dest.join("assets/sw.js")).unwrap(), "(globalThis.nxStorage||chrome.storage).local.get(k)");
         assert!(dest.join(WORKER_FILE).is_file() && dest.join(POLYFILL_FILE).is_file());
         assert!(!dest.join("stale").exists() && !dest.join("up").exists());
+        // Unchanged: the copy is left as it is. Changed: copied again.
+        std::fs::write(dest.join("marker"), "").unwrap();
+        patch_unpacked_copy(&src, &dest).unwrap();
+        assert!(dest.join("marker").exists(), "an unchanged folder isn't copied again");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(src.join("assets/new.js"), "").unwrap();
+        patch_unpacked_copy(&src, &dest).unwrap();
+        assert!(!dest.join("marker").exists() && dest.join("assets/new.js").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 

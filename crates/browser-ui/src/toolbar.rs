@@ -14,11 +14,7 @@ impl BrowserWindow {
         if self.model.detached.is_none() {
             return;
         }
-        let mut tools = Vec::new();
-        if self.store_page_id().is_some() {
-            tools.push(Node::Button { title: "Add to NxBrowser".into(), action: self.add_from_store(pop), style: Style::Primary, key: Key::None, enabled: true });
-        }
-        tools.extend(self.pinned_extensions(pop, button));
+        let mut tools = self.pinned_extensions(pop, button);
         // The visible way back, besides dropping the title bar on the main window's rail.
         let merge = pop.act(|this| {
             this.merge_requested = true;
@@ -55,16 +51,6 @@ impl BrowserWindow {
                 self.popover_anchors.insert(*kind, bounds);
             }
         }
-    }
-
-    /// Installs the Chrome Web Store listing the active page shows.
-    pub(crate) fn add_from_store(&self, pop: &mut Pop) -> u32 {
-        pop.act(|this| {
-            if let Some(id) = this.store_page_id() {
-                this.install_from_store(id);
-            }
-            this.notify();
-        })
     }
 
     /// A button per enabled, pinned extension (`wrap` making its icon one), badged as the extension sets it; a click

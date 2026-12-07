@@ -189,6 +189,8 @@ name = "browser-extensions"
 version = "0.1.12"
 dependencies = [
  "anyhow",
+ "base64",
+ "ring",
  "serde_json",
  "ureq",
 ]

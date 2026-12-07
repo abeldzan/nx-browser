@@ -42,6 +42,15 @@ fn capsule_w(buttons: usize) -> f64 {
 }
 
 /// `controls` on a small glass capsule, as a macOS 26 toolbar groups its buttons.
+/// Which `fit` of `count` tabs show when not all fit: a run around the shown one at `front`.
+fn visible_tabs(count: usize, front: usize, fit: usize) -> std::ops::Range<usize> {
+    if count <= fit {
+        return 0..count;
+    }
+    let start = front.saturating_sub(fit / 2).min(count - fit);
+    start..start + fit
+}
+
 fn group(controls: Vec<Node>) -> Node {
     Node::Glass { radius: CAPSULE_R, child: Box::new(Node::Column { gap: 0., pad: (2., 2.), children: vec![Node::Row { gap: 2., children: controls }] }) }
 }
@@ -216,7 +225,25 @@ impl BrowserWindow {
         // What the buttons leave. A resize sets the new widths on the strip's views rather than rebuilding it.
         let room = (avail - fixed((nav, page_n, window_n, plus))).floor().max(MIN_PILL + 4.);
         row.push(Node::Spacer);
-        row.push(self.tab_track(&tab.id, members, room, pop, pills));
+        // More tabs than fit even as icons: the ones around the shown tab, the rest under a "More Tabs" menu.
+        let fit = (((room - 2.) / (MIN_PILL + 2.)).floor() as usize).max(1);
+        if members.len() > fit {
+            let front = members.iter().position(|member| member.id == tab.id).unwrap_or(0);
+            let shown_range = visible_tabs(members.len(), front, fit.saturating_sub(1).max(1));
+            let hidden = members.iter().enumerate().filter(|(at, _)| !shown_range.contains(at)).map(|(_, member)| (member.id.clone(), tab_label(&member.title, &member.url))).collect::<Vec<_>>();
+            row.push(self.tab_track(&tab.id, &members[shown_range], (room - 40.).max(MIN_PILL + 4.), pop, pills));
+            let more = tool(pop, "chevron.down", "More Tabs", false, Box::new(move |this| {
+                let rows = hidden.iter().map(|(id, label)| {
+                    let id = id.clone();
+                    crate::settings::menu_item(label.clone(), true, move |this| this.click_tab(&id))
+                }).collect();
+                let (x, y) = this.engine.pointer().unwrap_or_default();
+                this.show_menu(rows, point(x as f32, y as f32));
+            }));
+            row.push(group(vec![more]));
+        } else {
+            row.push(self.tab_track(&tab.id, members, room, pop, pills));
+        }
         if plus {
             let new_tab = id.clone();
             // Right after the last tab, as in Safari.
@@ -348,8 +375,11 @@ impl BrowserWindow {
             move |this| this.close_tabs(vec![id.clone()])
         });
         let children = if width < FULL_PILL {
-            // Squeezed by a narrow window or many tabs: the icon alone, as Safari's.
-            vec![Node::Center(Box::new(self.tab_image(tab, 14.)))]
+            // Squeezed by a narrow window or many tabs: the icon alone, as Safari's, which turns into close on hover.
+            vec![
+                Node::Hover(false, Box::new(Node::Center(Box::new(self.tab_image(tab, 14.))))),
+                Node::Hover(true, Box::new(Node::Center(Box::new(Node::Tool { symbol: "xmark", tip: "Close Tab", action: close, on: false })))),
+            ]
         } else {
             self.pill_content(tab, shown, width, close, pop)
         };
@@ -434,10 +464,6 @@ impl BrowserWindow {
         };
         let id = tab_id.to_string();
         let mut tools = Vec::new();
-        // On a Chrome Web Store listing; a torn-off window has it in its title bar.
-        if self.model.detached.is_none() && self.active_tab_id().as_deref() == Some(tab_id) && self.store_page_id().is_some() {
-            tools.push(strip_tool(self.add_from_store(pop), "puzzlepiece.extension", "Add to NxBrowser", true));
-        }
         let mut tool = |symbol: &'static str, tip: &'static str, on: bool, run: crate::settings::MenuAction| tools.push(strip_tool(pop.act(run), symbol, tip, on));
         if peek {
             let keep = id.clone();
@@ -623,10 +649,19 @@ impl BrowserWindow {
                         crate::settings::menu_item("Rename Space", true, move |this| this.rename_space(&rename)),
                         None,
                         crate::settings::menu_item("Close Space", closable, move |this| {
-                            if let Err(error) = this.with_model(|model| model.delete_session(&close)) {
-                                this.status = format!("Couldn't close the space: {error}");
+                            let count = this.model.lock().tabs.iter().filter(|tab| tab.session_id == close).count();
+                            let close = close.clone();
+                            let run = move |this: &mut BrowserWindow| {
+                                if let Err(error) = this.with_model(|model| model.delete_session(&close)) {
+                                    this.status = format!("Couldn't close the space: {error}");
+                                }
+                                this.refresh_url();
+                            };
+                            if count == 0 {
+                                return run(this);
                             }
-                            this.refresh_url();
+                            let tabs = if count == 1 { "its tab".to_string() } else { format!("all {count} of its tabs") };
+                            this.ask_confirm("Close this space?", format!("This closes {tabs}. They can't be reopened."), "Close Space", run);
                         }),
                     ];
                     let (x, y) = this.engine.pointer().unwrap_or_default();
@@ -738,7 +773,11 @@ impl BrowserWindow {
     pub(crate) fn run_native_input(&mut self) {
         for input in std::mem::take(&mut self.native_input) {
             match input {
-                NativeInput::Gesture { key, phase, at, edges, shift } => {
+                // Past its press a gesture belongs to its own window, even once its frame's key no longer finds it
+                // (carried to another space or profile mid-drag): dropping these left the drag stuck for good.
+                NativeInput::Gesture { phase: Phase::Move, at, shift, .. } if self.gesture.is_some() => self.track_gesture(at, shift),
+                NativeInput::Gesture { phase: Phase::End, at, shift, .. } => self.end_gesture(at, shift),
+                NativeInput::Gesture { key, phase, at, edges, .. } => {
                     let tabs = self.model.lock().session_tabs().into_iter().cloned().collect::<Vec<_>>();
                     let Some(id) = tabs.iter().find(|tab| self.group_of(&tab.id) == key && self.is_front(&tab.id)).map(|tab| tab.id.clone()) else {
                         continue;
@@ -749,13 +788,6 @@ impl BrowserWindow {
                             self.begin_resize(&id, edges, at);
                         }
                         Phase::Begin => self.begin_move(&id, at),
-                        Phase::Move if self.gesture.is_some() => self.track_gesture(at, shift),
-                        Phase::End if self.gesture.is_some() => {
-                            self.track_gesture(at, shift);
-                            // Released past the window's edge: the window leaves the app for an OS window of its own.
-                            let out = self.torn_off(at).then(|| self.screen_origin() + at);
-                            self.finish_gesture(out);
-                        }
                         Phase::Enter => {
                             let hover = !self.active_tab_id().is_some_and(|active| self.group_of(&active) == key) && self.model.lock().settings.focus_on_hover;
                             // Not mid-drag, nor while typing an address, which passing over another window would cut off.
@@ -777,6 +809,8 @@ impl BrowserWindow {
                     let space = self.space_drag.clone().unwrap_or_default();
                     self.drag_space(&space, phase, at);
                 }
+                // A move or release of a drag already ended (its release was lost and stood in for) is stale.
+                NativeInput::Drag { phase, .. } if phase != Phase::Begin => {}
                 NativeInput::Drag { id, phase, at } => match self.drag_items.iter().find(|(drag, _)| *drag == id).map(|(_, item)| item) {
                     Some(DragItem::Tab(tab)) => {
                         let tab = tab.clone();
@@ -835,6 +869,30 @@ impl BrowserWindow {
             Phase::Enter => {}
         }
         self.notify();
+    }
+
+    fn end_gesture(&mut self, at: Point, shift: bool) {
+        if self.gesture.is_none() {
+            return;
+        }
+        self.track_gesture(at, shift);
+        // Released past the window's edge: the window leaves the app for an OS window of its own.
+        let out = self.torn_off(at).then(|| self.screen_origin() + at);
+        self.finish_gesture(out);
+    }
+
+    /// Ends drags whose release AppKit never delivered (their view left the window mid-drag), where they were last
+    /// seen: otherwise the dragged window or tab stays lifted, and nothing else can be moved or closed.
+    pub(crate) fn end_lost_drags(&mut self) {
+        if browser_engine_macos::mouse_held() {
+            return;
+        }
+        if let Some((x, y)) = self.gesture.as_ref().map(|gesture| gesture.pointer) {
+            self.end_gesture(point(x, y), false);
+        }
+        if let Some((tab, at)) = self.tab_drag.clone() {
+            self.drag_tab(&tab.id, Phase::End, at);
+        }
     }
 
     fn drag_space(&mut self, space: &str, phase: Phase, at: Point) {
@@ -920,6 +978,15 @@ fn bounds(rect: &LogicalRect) -> Bounds {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overflowing_tabs_keep_the_shown_one_in_view() {
+        use super::visible_tabs;
+        assert_eq!(visible_tabs(5, 2, 10), 0..5);
+        assert_eq!(visible_tabs(20, 0, 5), 0..5);
+        assert_eq!(visible_tabs(20, 10, 5), 8..13);
+        assert_eq!(visible_tabs(20, 19, 5), 15..20);
+    }
+
     #[test]
     fn space_mark_numbers_default_names_and_initials_the_rest() {
         assert_eq!(super::space_mark("Space 3"), "3");

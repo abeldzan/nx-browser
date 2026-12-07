@@ -249,6 +249,8 @@ impl Model {
             vault_key: None,
         };
         model.reload()?;
+        // Downloads still running when the last run ended were cut off; they'd otherwise sit at "Interrupted" forever.
+        model.storage.execute("UPDATE downloads SET status = 'error: Stopped when NxBrowser quit' WHERE status = 'running'", params![])?;
         // A private profile left by the last run (quit or crash) has nothing worth keeping.
         let leftover: Vec<String> = model.profiles.iter().filter(|p| p.is_private()).map(|p| p.id.clone()).collect();
         for id in &leftover {
@@ -432,6 +434,26 @@ impl Model {
     }
 
     /// Clears the active profile's history and/or download list.
+    /// Removes every visit to `url` from the active profile's history.
+    pub fn delete_history_url(&self, url: &str) -> anyhow::Result<()> {
+        self.storage.execute("DELETE FROM history WHERE profile_id = ?1 AND url = ?2", params![self.active_profile_id, url])?;
+        Ok(())
+    }
+
+    /// Removes every visit to a page on `host` (with or without `www.`) from the active profile's history.
+    pub fn delete_history_site(&self, host: &str) -> anyhow::Result<()> {
+        let host = host.trim_start_matches("www.");
+        // `substr` rather than LIKE: a host's `_` would match any character.
+        self.storage.execute(
+            "DELETE FROM history WHERE profile_id = ?1 AND EXISTS (
+                SELECT 1 FROM (SELECT substr(url, instr(url, '://') + 3) AS rest) WHERE
+                rest = ?2 OR rest = 'www.' || ?2 OR substr(rest, 1, length(?2) + 1) IN (?2 || '/', ?2 || '?', ?2 || '#')
+                OR substr(rest, 1, length(?2) + 5) IN ('www.' || ?2 || '/', 'www.' || ?2 || '?', 'www.' || ?2 || '#'))",
+            params![self.active_profile_id, host],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_data(&self, history: bool, downloads: bool) -> anyhow::Result<()> {
         if history {
             self.storage.execute("DELETE FROM history WHERE profile_id = ?1", params![self.active_profile_id])?;
@@ -1074,6 +1096,19 @@ impl Model {
         Ok(())
     }
 
+    /// Sites the user chose "Never" for, A to Z.
+    pub fn never_save_sites(&self, profile_id: &str) -> anyhow::Result<Vec<String>> {
+        let mut stmt = self.storage.conn().prepare_cached("SELECT origin FROM password_never WHERE profile_id = ?1 ORDER BY origin")?;
+        let rows = stmt.query_map(params![profile_id], |row| row.get(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Undoes `never_save`: the site may offer to save passwords again.
+    pub fn allow_save(&self, profile_id: &str, origin: &str) -> anyhow::Result<()> {
+        self.storage.execute("DELETE FROM password_never WHERE profile_id = ?1 AND origin = ?2", params![profile_id, origin])?;
+        Ok(())
+    }
+
     pub fn is_never_save(&self, profile_id: &str, origin: &str) -> anyhow::Result<bool> {
         Ok(self
             .storage
@@ -1259,6 +1294,11 @@ impl Model {
             "DELETE FROM downloads WHERE profile_id = ?1 AND status != 'running'",
             params![self.active_profile_id],
         )?;
+        Ok(())
+    }
+
+    pub fn remove_download(&self, id: &str) -> anyhow::Result<()> {
+        self.storage.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -2272,6 +2312,19 @@ mod tests {
                 params![model.active_profile_id, url, title, at],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn deleting_a_site_keeps_other_sites() {
+        let model = Model::open(Storage::open_in_memory().unwrap()).unwrap();
+        for url in ["https://a.com/", "https://www.a.com/x", "https://a.com?q", "https://a.company/", "https://b.com/a.com/"] {
+            visit_at(&model, url, "", 1);
+        }
+        model.delete_history_site("a.com").unwrap();
+        let left = model.search_history("", 10).unwrap().into_iter().map(|entry| entry.url).collect::<Vec<_>>();
+        assert_eq!(left.len(), 2, "{left:?}");
+        model.delete_history_url("https://a.company/").unwrap();
+        assert_eq!(model.search_history("", 10).unwrap().len(), 1);
     }
 
     #[test]

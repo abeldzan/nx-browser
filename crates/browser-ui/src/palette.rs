@@ -245,17 +245,20 @@ impl BrowserWindow {
                 add(&name, item("Extensions", name.clone(), "Open extension", Run::Extension(extension.id.clone())));
             }
         }
-        if !query.is_empty() {
+        // "@bookmarks" or "@history" alone lists the newest.
+        if !query.is_empty() || matches!(only, Some("Bookmarks" | "History")) {
             let mut links = Vec::new();
             if only == Some("Bookmarks") {
                 links = model.bookmarks().unwrap_or_default().into_iter().map(|b| (b.url, b.title)).collect();
             } else if only == Some("History") {
-                links = model.history().unwrap_or_default().into_iter().map(|h| (h.url, h.title)).collect();
+                links = model.search_history(query, 40).unwrap_or_default().into_iter().map(|h| (h.url, h.title)).collect();
             } else if only.is_none() {
                 links = model.suggest(query, 6).unwrap_or_default();
             }
             let open = model.session_tabs().iter().map(|tab| tab.url.clone()).collect::<Vec<_>>();
-            for (url, title) in links.into_iter().filter(|(url, _)| !open.contains(url)).take(6) {
+            // Filter before `take`, or only the 6 newest bookmarks could ever match.
+            let matches = |(url, title): &(String, String)| !open.contains(url) && score(&format!("{title} {url}"), query).is_some();
+            for (url, title) in links.into_iter().filter(matches).take(6) {
                 let label = if title.is_empty() { url.clone() } else { title };
                 add(&format!("{label} {url}"), item(only.unwrap_or("History"), label, url.clone(), Run::Open(url)));
             }
@@ -263,6 +266,8 @@ impl BrowserWindow {
         drop(model);
 
         ranked.sort_by_key(|(rank, _)| *rank);
+        // Search goes after prefix matches but above loose ones, so Enter on "cat" searches instead of "Duplicate tab".
+        let strong = ranked.iter().filter(|(rank, _)| *rank <= 1).count().min(MAX_ROWS - 1);
         let mut items = ranked.into_iter().map(|(_, entry)| entry).collect::<Vec<_>>();
         if typed.is_empty() {
             return items.into_iter().take(MAX_ROWS).collect();
@@ -276,12 +281,9 @@ impl BrowserWindow {
             let looks_like_url = !url.starts_with(settings.search_template().split("%s").next().unwrap_or_default());
             let label = if looks_like_url { format!("Open {typed}") } else { format!("Search for “{typed}”") };
             let go = item("Go", label, "⌘↵ new tab", Run::Open(url));
-            // A URL is clearly meant to be opened; otherwise matches come first.
-            if looks_like_url || items.is_empty() {
-                items.insert(0, go);
-            } else {
-                items.push(go);
-            }
+            // A URL is clearly meant to be opened; otherwise strong matches (and the calculator) come first.
+            let at = if looks_like_url { 0 } else { strong + usize::from(items.first().is_some_and(|first| first.section == "Calculator")) };
+            items.insert(at.min(items.len()), go);
         }
         items.truncate(MAX_ROWS);
         items
@@ -309,11 +311,15 @@ impl BrowserWindow {
                 let active = self.active_tab_id();
                 let others = self.model.lock().session_tabs().iter().map(|tab| tab.id.clone())
                     .filter(|id| Some(id) != active.as_ref()).collect::<Vec<_>>();
-                self.close_tabs(others);
+                if others.len() > 1 {
+                    self.ask_confirm(format!("Close {} other tabs?", others.len()), "Closed tabs can be reopened one at a time with \u{21e7}\u{2318}T.", "Close Tabs", move |this| this.close_tabs(others.clone()));
+                } else {
+                    self.close_tabs(others);
+                }
             }
             Run::CloseAll => {
-                let all = self.model.lock().session_tabs().iter().map(|tab| tab.id.clone()).collect();
-                self.close_tabs(all);
+                let all = self.model.lock().session_tabs().iter().map(|tab| tab.id.clone()).collect::<Vec<_>>();
+                self.ask_confirm(format!("Close all {} tabs?", all.len()), "Closed tabs can be reopened one at a time with \u{21e7}\u{2318}T.", "Close Tabs", move |this| this.close_tabs(all.clone()));
             }
             Run::ToggleMute => {
                 if let Some(id) = self.active_tab_id() {
@@ -328,7 +334,7 @@ impl BrowserWindow {
             Run::Pref(change) => self.set_pref(change),
             Run::Tab(id) => self.focus_window(&id),
             Run::Closed(url) => match self.with_model(|model| model.reopen_closed_url(Some(&url))) {
-                Ok(Some(id)) => self.focus_window(&id),
+                Ok(Some(id)) => self.reopened(&id),
                 _ => self.status = "That tab is no longer in recently closed".into(),
             },
             Run::Space(id) => self.with_model(|model| { let _ = model.switch_session(&id); }),
@@ -432,6 +438,10 @@ impl BrowserWindow {
             }
             children.push(Node::Separator);
             children.push(Node::Column { gap: 1., pad: (6., 6.), children: rows });
+        } else if !self.typed(PALETTE_QUERY).trim().is_empty() {
+            children.push(Node::Separator);
+            let empty = Node::Item { height: 30., click: None, drag: None, children: vec![title("No matches", 13., Weight::Regular, Ink::Secondary)] };
+            children.push(Node::Column { gap: 1., pad: (14., 6.), children: vec![empty] });
         }
         Node::Column { gap: 0., pad: (0., 0.), children }
     }

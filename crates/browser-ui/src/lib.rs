@@ -29,6 +29,23 @@ pub fn run() {
     browser_engine_macos::run(Box::new(host), !self_test);
 }
 
+thread_local! {
+    /// Quit was already confirmed (Restart to Update asks before starting the updater).
+    static QUIT_CONFIRMED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Asks before quitting with downloads running; true to go ahead.
+pub(crate) fn confirm_quit() -> bool {
+    let running = WINDOWS.with_borrow(|windows| windows.iter().map(|(_, view)| view.try_borrow().map_or(0, |view| view.web_downloads.len())).sum::<usize>());
+    let quit = running == 0 || browser_engine_macos::confirm_alert(
+        if running == 1 { "A download is in progress." } else { "Downloads are in progress." },
+        "Quitting now stops them, and they'll have to be downloaded again.",
+        "Quit",
+    );
+    QUIT_CONFIRMED.set(quit);
+    quit
+}
+
 struct Host {
     self_test: bool,
     started: Instant,
@@ -91,6 +108,10 @@ impl AppHost for Host {
             });
         }
         browser_engine_macos::activate();
+    }
+
+    fn should_quit(&self) -> bool {
+        QUIT_CONFIRMED.get() || confirm_quit()
     }
 
     fn reopen(&self, _visible: bool) {

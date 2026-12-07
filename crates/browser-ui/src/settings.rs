@@ -101,24 +101,24 @@ impl SettingsSection {
             Self::Profiles => "new profile icon color rename delete switch export import backup",
             Self::General => "on startup restore session new tab page home focus windows hover click default browser links other apps profile",
             Self::Shortcuts => "keyboard keys reset",
-            Self::Appearance => "theme dark light system font typeface page zoom accent color size line height reduce motion site zoom background wallpaper liquid glass",
-            Self::Search => "address bar google duckduckgo",
-            Self::Privacy => "save browsing history https ads trackers block pop-ups popups fraudulent warnings clear cookies site data permissions",
-            Self::Passwords => "offer save suggest autofill logins vault",
+            Self::Appearance => "theme dark mode light system font typeface page zoom accent colour color size line height reduce motion animation site zoom background wallpaper liquid glass",
+            Self::Search => "search engine address bar url google duckduckgo bing brave startpage ecosia",
+            Self::Privacy => "privacy security save browsing history https ads adblock trackers block pop-ups popups fraudulent warnings clear cookies site data permissions camera microphone",
+            Self::Passwords => "passwords offer save suggest autofill fill logins sign in keychain vault never",
             Self::Content => "javascript custom user agent",
             Self::Downloads => "location folder ask where save file screenshot",
             Self::Terminal => "font size line height cursor scrollback shell",
-            Self::Performance => "suspend background tabs maximum live tabs memory",
+            Self::Performance => "performance speed suspend sleep background tabs maximum live tabs memory ram",
             Self::Developer => "web inspector inspect element",
             Self::About => "version update check restart engine webkit data folder",
         }
     }
 
-    /// Whether search `query` (already lowercased) should list this section.
+    /// Whether search `query` (already lowercased) should list this section: every word of it found in its
+    /// name or keywords ("dark mode"), or the whole query in a shortcut.
     fn matches(self, query: &str) -> bool {
-        query.is_empty()
-            || self.label().to_lowercase().contains(query)
-            || self.keywords().contains(query)
+        let text = format!("{} {}", self.label().to_lowercase(), self.keywords());
+        query.split_whitespace().all(|word| text.contains(word))
             || (self == Self::Shortcuts && SHORTCUTS.iter().any(|binding| crate::shortcuts::matches(binding, query)))
     }
 }
@@ -522,19 +522,23 @@ impl BrowserWindow {
             )],
             SettingsSection::Privacy => {
                 let clear_history = pop.act(|this| {
-                    let cleared = this.model.lock().clear_data(true, false);
-                    this.settings_note = Some(cleared.map_or_else(|error| format!("Couldn't clear history: {error}"), |()| "History cleared".into()));
+                    this.ask_confirm("Clear all history?", "Every page you've visited in this profile is removed. This can't be undone.", "Clear History", |this| {
+                        let cleared = this.model.lock().clear_data(true, false);
+                        this.settings_note = Some(cleared.map_or_else(|error| format!("Couldn't clear history: {error}"), |()| "History cleared".into()));
+                    });
                 });
                 let clear_downloads = pop.act(|this| {
                     let cleared = this.model.lock().clear_data(false, true);
                     this.settings_note = Some(cleared.map_or_else(|error| format!("Couldn't clear the download list: {error}"), |()| "Download list cleared".into()));
                 });
                 let clear_site_data = pop.act(|this| {
-                    let store = Some(this.model.lock()).and_then(|model| model.active_profile().map(|p| p.data_store_id.clone()));
-                    if let Some(store) = store {
-                        this.engine.clear_site_data(&store);
-                    }
-                    this.settings_note = Some("Cookies, cache and site data cleared".into());
+                    this.ask_confirm("Clear cookies and site data?", "You'll be signed out of every website in this profile.", "Clear Data", |this| {
+                        let store = Some(this.model.lock()).and_then(|model| model.active_profile().map(|p| p.data_store_id.clone()));
+                        if let Some(store) = store {
+                            this.engine.clear_site_data(&store);
+                        }
+                        this.settings_note = Some("Cookies, cache and site data cleared".into());
+                    });
                 });
                 let mut page = vec![
                     setting("Save browsing history", None, switch(pop, settings.save_history, |s, v| s.save_history = v)),
@@ -563,6 +567,7 @@ impl BrowserWindow {
                     setting("Suggest saved passwords", Some("Lists saved logins when you click a sign-in field."), switch(pop, settings.autofill_passwords, |s, v| s.autofill_passwords = v)),
                 ];
                 page.extend(self.passwords_settings(pop));
+                page.extend(self.never_save_list(pop));
                 page
             }
             SettingsSection::Content => {
@@ -696,7 +701,7 @@ impl BrowserWindow {
         let status = crate::update::status().clone();
         let detail = match &status {
             Status::Unavailable => "This build doesn't update itself.".to_string(),
-            Status::Idle => "Updates come from GitHub releases.".to_string(),
+            Status::Idle => crate::update::last_checked().map_or_else(|| "Updates come from GitHub releases.".to_string(), |checked| format!("NxBrowser is up to date. {checked}.")),
             Status::Checking => "Checking…".to_string(),
             Status::Downloading(version) => format!("Downloading NxBrowser {version}…"),
             Status::Ready { version, .. } => format!("NxBrowser {version} is ready to install."),
@@ -807,6 +812,26 @@ impl BrowserWindow {
             }
         }
         self.notify();
+    }
+
+    /// Sites set to never save passwords, each with a way back.
+    fn never_save_list(&self, pop: &mut Pop) -> Vec<Node> {
+        let profile = self.model.lock().active_profile_id.clone();
+        let sites = self.model.lock().never_save_sites(&profile).unwrap_or_default();
+        if sites.is_empty() {
+            return Vec::new();
+        }
+        let mut rows = vec![heading("Never saved for these sites")];
+        for origin in sites {
+            let (profile, remove) = (profile.clone(), origin.clone());
+            let run = pop.act(move |this| {
+                let _ = this.model.lock().allow_save(&profile, &remove);
+                this.notify();
+            });
+            let host = origin.split("://").nth(1).unwrap_or(&origin).to_string();
+            rows.push(Node::Row { gap: 8., children: vec![title(host, 13., Weight::Regular, Ink::Primary), Node::Spacer, button_if(true, "Remove", run)] });
+        }
+        rows
     }
 
     fn permission_list(&self, pop: &mut Pop) -> Vec<Node> {
@@ -935,6 +960,14 @@ fn pick_path(no: isize, folder: bool, set: fn(&mut Settings, String)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_search_matches_each_word() {
+        assert!(SettingsSection::Appearance.matches("dark mode"));
+        assert!(SettingsSection::Passwords.matches("password autofill"));
+        assert!(SettingsSection::Privacy.matches(""));
+        assert!(!SettingsSection::Terminal.matches("dark mode"));
+    }
 
     #[test]
     fn search_finds_sections_by_setting_and_shortcut() {

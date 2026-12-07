@@ -108,7 +108,9 @@ fn bookmark_row(bookmark: &Bookmark, pop: &mut Pop) -> Node {
             symbol: "xmark",
             tip: "Remove",
             action: pop.act(move |this| {
-                let _ = this.model.lock().delete_bookmark(&remove);
+                if let Err(error) = this.model.lock().delete_bookmark(&remove) {
+                    this.status = format!("Couldn't remove the bookmark: {error}");
+                }
             }),
             on: false,
         },

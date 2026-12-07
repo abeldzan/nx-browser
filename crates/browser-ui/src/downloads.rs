@@ -48,12 +48,25 @@ impl BrowserWindow {
             }
             if done {
                 let reveal = entry.path.clone();
-                children.push(Node::Hover(true, Box::new(Node::Tool { symbol: "magnifyingglass", tip: "Show in Finder", action: pop.act(move |_| open_path(&reveal, true)), on: false })));
+                children.push(Node::Hover(true, Box::new(Node::Tool { symbol: "magnifyingglass", tip: "Show in Finder", action: pop.act(move |this| open_path(this, &reveal, true)), on: false })));
+            }
+            if failed && entry.url.starts_with("http") {
+                let (id, url) = (entry.id.clone(), entry.url.clone());
+                let retry = pop.act(move |this| {
+                    let tab = this.active_tab_id().unwrap_or_default();
+                    if this.engine.download(&tab, &url) {
+                        let _ = this.model.lock().remove_download(&id);
+                    } else {
+                        this.status = "Open a page first, then try again".into();
+                    }
+                    this.notify();
+                });
+                children.push(Node::Tool { symbol: "arrow.clockwise", tip: "Retry", action: retry, on: false });
             }
             let path = entry.path.clone();
             rows.push(Node::Item {
                 height: f64::from(ROW_H),
-                click: done.then(|| pop.act(move |_| open_path(&path, false))),
+                click: done.then(|| pop.act(move |this| open_path(this, &path, false))),
                 // Dragging the row out drops the file on a page (or anywhere) as from Finder.
                 drag: done.then(|| entry.path.clone().into()),
                 children,
@@ -72,13 +85,21 @@ impl BrowserWindow {
     }
 }
 
-/// Opens a downloaded file, or reveals it in Finder.
-fn open_path(path: &str, reveal: bool) {
+/// Opens a downloaded file, or reveals it in Finder; says so when it's been moved or deleted.
+fn open_path(this: &mut BrowserWindow, path: &str, reveal: bool) {
+    if !std::path::Path::new(path).exists() {
+        this.status = "The file was moved or deleted".into();
+        this.notify();
+        return;
+    }
     let mut command = std::process::Command::new("open");
     if reveal {
         command.arg("-R");
     }
-    let _ = command.arg(path).spawn();
+    if command.arg(path).spawn().is_err() {
+        this.status = "Couldn't open the file".into();
+        this.notify();
+    }
 }
 
 fn human_bytes(bytes: u64) -> String {

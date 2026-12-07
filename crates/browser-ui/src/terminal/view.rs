@@ -83,8 +83,11 @@ pub struct TerminalView {
     font: String,
     font_size: f32,
     line_height: f32,
-    /// The shell exited (or never started); the window closes the tab.
+    /// The shell exited (or never started); the window closes the tab unless `keep_open`.
     pub exited: bool,
+    /// The shell died right after starting: the tab stays so its error can be read.
+    pub keep_open: bool,
+    started: std::time::Instant,
     /// A link Cmd-clicked in the output, for the window to open in a new tab.
     pub open_url: Option<String>,
     /// The native view showing it; shared so the engine can place it without the terminal borrowed.
@@ -122,6 +125,8 @@ impl TerminalView {
             font_size: 0.,
             line_height: 0.,
             exited: false,
+            keep_open: false,
+            started: std::time::Instant::now(),
             open_url: None,
             surface: TermSurface::new(Box::new(Link(tab_id.to_string()))).map(Rc::new),
         };
@@ -141,13 +146,13 @@ impl TerminalView {
                         dispatch2::DispatchQueue::main().exec_sync(move || super::feed(&id, bytes));
                     }
                     dispatch2::DispatchQueue::main().exec_async(move || {
-                        super::with(&id, |view| view.exited = true);
+                        super::with(&id, TerminalView::finish);
                     });
                 });
             }
             Err(error) => {
                 view.emu.feed(format!("Could not start a shell: {error}\r\n").as_bytes());
-                view.exited = true;
+                view.finish();
             }
         }
         view
@@ -223,6 +228,20 @@ impl TerminalView {
     }
 
     /// Runs output through the image filter and the emulator, answering whatever the program asked.
+    /// The program running in the foreground (`vim`, a build), not the shell waiting at its prompt.
+    pub fn running(&self) -> Option<String> {
+        self.pty.as_ref().filter(|_| !self.exited)?.foreground()
+    }
+
+    /// The shell is gone. One that died within 2s (a bad shell in Settings, a broken rc file) keeps the tab open.
+    fn finish(&mut self) {
+        self.exited = true;
+        if self.started.elapsed() < std::time::Duration::from_secs(2) {
+            self.keep_open = true;
+            self.feed("\r\n[The shell exited right away. Check Settings \u{25b8} Terminal \u{25b8} Shell. \u{2318}W closes this tab.]\r\n".as_bytes());
+        }
+    }
+
     pub(super) fn feed(&mut self, bytes: &[u8]) {
         for piece in self.splitter.split(bytes) {
             match piece {
@@ -362,6 +381,18 @@ impl TerminalView {
         }
         if paste {
             self.paste();
+            return true;
+        }
+        // ⇧Page Up/Down page through the scrollback, as in most terminals; full-screen apps get the keys.
+        let page = match keys.key.as_str() {
+            "pageup" => 1,
+            "pagedown" => -1,
+            _ => 0,
+        };
+        if page != 0 && m.shift && !self.emu.mode().contains(TermMode::ALT_SCREEN) {
+            let rows = i32::from(self.emu.size().0.saturating_sub(1).max(1));
+            self.emu.scroll_by(page * rows);
+            self.redraw();
             return true;
         }
         match key_bytes(keys, self.emu.mode()) {

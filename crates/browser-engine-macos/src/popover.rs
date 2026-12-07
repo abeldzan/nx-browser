@@ -1387,6 +1387,34 @@ define_class!(
             }
         }
 
+        // VoiceOver: a clickable item is a button named by its tooltip or its text, and pressing it clicks it.
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            self.ivars().click.get().is_some()
+        }
+
+        #[unsafe(method_id(accessibilityRole))]
+        fn accessibility_role(&self) -> Option<Retained<NSString>> {
+            self.ivars().click.get().map(|_| NSString::from_str("AXButton"))
+        }
+
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            self.toolTip().or_else(|| {
+                let text = texts_in(self).join(" ");
+                (!text.is_empty()).then(|| NSString::from_str(&text))
+            })
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> Bool {
+            let Some(action) = self.ivars().click.get() else {
+                return Bool::NO;
+            };
+            send_for(self, EngineEvent::PopoverAction(action));
+            Bool::YES
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             if self.ivars().click.get().is_none() {
@@ -1405,6 +1433,18 @@ define_class!(
         }
     }
 );
+
+/// The text of every label inside `view`, in order: an item's name for VoiceOver when it has no tooltip.
+fn texts_in(view: &NSView) -> Vec<String> {
+    view.subviews()
+        .iter()
+        .flat_map(|child| match child.downcast_ref::<NSTextField>() {
+            Some(field) => vec![field.stringValue().to_string()],
+            None => texts_in(&child),
+        })
+        .filter(|text| !text.is_empty())
+        .collect()
+}
 
 impl NxPopoverItem {
     fn new(mtm: MainThreadMarker, click: Option<u32>, drag: Option<PathBuf>) -> Retained<Self> {
@@ -1752,10 +1792,13 @@ impl Build<'_> {
                 self.width = outer;
                 stack.setAlignment(NSLayoutAttribute::Leading);
                 stack.setEdgeInsets(objc2_foundation::NSEdgeInsets { top: pad.1, left: pad.0, bottom: pad.1, right: pad.0 });
+                // In a row it takes the free width, like a flex-1 column (after a `Spacer`, at 1). Its children's widths
+                // are pinned to it, so they must give way too: at a label's 251 they lost to an icon's 250, which then
+                // stretched and pushed short Downloads rows to mid-row.
                 for child in stack.arrangedSubviews().iter() {
                     child.widthAnchor().constraintEqualToAnchor_constant(&stack.widthAnchor(), -2. * pad.0).setActive(true);
+                    child.setContentHuggingPriority_forOrientation(2., NSLayoutConstraintOrientation::Horizontal);
                 }
-                // In a row it takes the free width, like a flex-1 column.
                 stack.setHuggingPriority_forOrientation(1., NSLayoutConstraintOrientation::Horizontal);
                 Retained::into_super(stack)
             }

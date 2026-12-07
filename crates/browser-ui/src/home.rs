@@ -168,7 +168,12 @@ fn home_page(id: &str, width: f64, height: f64, cover: f64, pinned: &[Bookmark],
                     let _ = this.model.lock().save_bookmark(None, &pin_url, &pin_title, true);
                     this.notify();
                 });
-                let menu = menu(pop, url, vec![("Add to Favorites", pin)]);
+                let site = site_host(url);
+                let forget: Extra = Rc::new(move |this: &mut BrowserWindow| {
+                    let _ = this.model.lock().delete_history_site(&site);
+                    this.notify();
+                });
+                let menu = menu(pop, url, vec![("Add to Favorites", pin), ("Remove from History", forget)]);
                 tile(open(pop, url), Some(menu), url, name)
             })
             .collect();

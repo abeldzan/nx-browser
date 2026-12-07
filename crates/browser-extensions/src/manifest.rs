@@ -13,6 +13,8 @@ pub struct Manifest {
     pub side_panel: Option<String>,
     /// Declares an MV3 `action`, so it has `chrome.action.onClicked` to hear its button.
     pub action: bool,
+    /// Required API permissions and host patterns (MV3 `host_permissions`, MV2 hosts in `permissions`, content script sites).
+    pub permissions: Vec<String>,
 }
 
 pub fn read_manifest(dir: &Path) -> anyhow::Result<Manifest> {
@@ -35,6 +37,13 @@ pub fn read_manifest(dir: &Path) -> anyhow::Result<Manifest> {
         popup: action["default_popup"].as_str().is_some_and(|page| !page.is_empty()),
         side_panel: json["side_panel"]["default_path"].as_str().map(str::to_string),
         action: json["action"].is_object(),
+        permissions: [&json["permissions"], &json["host_permissions"]]
+            .into_iter()
+            .chain(json["content_scripts"].as_array().into_iter().flatten().map(|script| &script["matches"]))
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|value| value.as_str().map(str::to_string))
+            .collect(),
     })
 }
 

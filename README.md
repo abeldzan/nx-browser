@@ -38,12 +38,12 @@ Apple Silicon, macOS 14 or newer. The app is ad-hoc signed, not notarized, so th
 Inspired by Arc, Vivaldi and Zen. You can:
 - search tabs, bookmarks, history, spaces, profiles, extensions and every action
 - narrow the search with scopes: `@tabs` / `%`, `@bookmarks` / `*`, `@history` / `^`, `@actions` / `>`, `@spaces`
-- flip settings in place (theme, compact mode, JavaScript, ad blocking…)
+- flip settings in place (theme, reduced motion, HTTPS-only, JavaScript, ad blocking)
 - do arithmetic with the built-in calculator: type `12*(3+4)` and the result is copied
 - search other sites with **bangs**: `!yt lofi`, `!gh gpui`, `!w rust`, `!mdn fetch`, `!crates serde`, `!claude …` and 20 more
 
 ### Extensions
-- **Chrome Web Store extensions run unmodified** on WebKit's native web extension runtime (the one Safari uses), MV2 and MV3. Install from the store page, by pasting a link or ID, or load a `.crx` file or unpacked folder from disk.
+- **Chrome Web Store extensions run unmodified** on WebKit's native web extension runtime (the one Safari uses), MV2 and MV3. Install with the store page's own button (it reads **Add to NxBrowser**), by pasting a link or ID, or load a `.crx` file or unpacked folder from disk.
 - Popups open as native popovers. Options pages and side panels open as floating windows. Extensions can be pinned to the sidebar (the title bar in a torn-off window).
 - Extensions are enabled per profile, and so is their storage.
 - Native messaging works with the helpers desktop apps install for Chrome (password managers and the like), and extensions can replace the new tab page.
@@ -63,16 +63,17 @@ Inspired by Arc, Vivaldi and Zen. You can:
 - Address bar suggestions from history, bookmarks and your search engine (DuckDuckGo, Google, Bing, Brave, Startpage or Ecosia).
 - A new-tab page with your bookmarks and pinned and recently visited sites, plus history, bookmark and download panels.
 - Drag finished downloads straight from the downloads popover into a page or Finder.
+- ⌘-click or middle-click a link to open it in a background tab (add ⇧ to switch to it).
 - Find in page, per-site zoom, print, reopen closed tabs (⌘⇧T), HTML5 fullscreen.
 - Pages can be inspected from Safari's Develop menu (⌥⌘I).
 
 ### Performance
 - Native AppKit interface: web views are ordinary views in the window, so they move in the same frame as the interface.
-- WebViews are created lazily, and background tabs are suspended after a configurable time and live-tab limit. Suspended tabs stay in the tab bar but use no memory until you open them again.
+- WebViews are created lazily, and background tabs are suspended after a configurable time and live-tab limit (30 minutes and 12 tabs by default). Suspended tabs stay in the tab bar but use no memory until you open them again, and come back with their history and scroll position. Tabs you have typed into, or that are playing sound or using the camera, are never suspended.
 - Sessions are saved continuously, so a crash or restart brings every tab back.
 
 ### Make it yours
-- Light, dark or system theme, any accent color, comfortable or compact density, and reduced motion.
+- Light, dark or system theme, any accent color, and reduced motion (it also follows the macOS setting).
 - **Every shortcut can be rebound** in Settings → Shortcuts.
 
 ## Keyboard shortcuts

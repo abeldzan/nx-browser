@@ -45,6 +45,8 @@ thread_local! {
     static POPUPS: RefCell<HashMap<String, Retained<WKWebView>>> = RefCell::new(HashMap::new());
     /// Muted tabs, kept across windows and page re-creation (a suspended tab comes back muted).
     static MUTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Page views (by address) whose current page the user typed into: suspending them would lose the text.
+    static EDITED: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     /// App shortcuts by keystroke (`cmd-shift-t`), shared by every window's key monitor.
     static KEYMAP: RefCell<HashMap<String, Shortcut>> = RefCell::new(HashMap::new());
     /// The page-first shortcut of the last key handed to a page, fired if the page reports it unhandled.
@@ -54,9 +56,9 @@ thread_local! {
     static BLOCKLIST: RefCell<Blocklist> = RefCell::new(Blocklist::default());
     /// Camera/microphone requests waiting for the user, by `EngineEvent::Permission::request`.
     static ASKS: RefCell<HashMap<u64, PermissionReply>> = RefCell::new(HashMap::new());
-    /// Password-script messages waiting for the UI, by `EngineEvent::Passwords::request`.
+    /// Password- and store-script messages waiting for the UI, by their event's `request`.
     /// shortcut: a tab closed before the UI answers leaves its entry here; evict on close if that ever matters.
-    static PASSWORD_ASKS: RefCell<HashMap<u64, ScriptReply>> = RefCell::new(HashMap::new());
+    static SCRIPT_ASKS: RefCell<HashMap<u64, ScriptReply>> = RefCell::new(HashMap::new());
     /// Page dialogs waiting for the user, by `EngineEvent::Dialog::request`.
     static DIALOGS: RefCell<HashMap<u64, DialogReply>> = RefCell::new(HashMap::new());
     static PRIVATE_STORES: RefCell<HashMap<String, Retained<WKWebsiteDataStore>>> = RefCell::new(HashMap::new());
@@ -300,6 +302,16 @@ define_class!(
                 let _ = self.ivars().events.borrow().send(EngineEvent::Peek { url });
                 return;
             }
+            // ⌘-click and middle-click (button 2 on macOS) open the link in a new tab, as in Safari and Chrome.
+            let flags = navigation_action.modifierFlags();
+            let new_tab = navigation_action.navigationType() == WKNavigationType::LinkActivated
+                && (flags.contains(NSEventModifierFlags::Command) || navigation_action.buttonNumber() == 2);
+            if let (true, Some(url)) = (new_tab, target.clone().filter(|url| url.starts_with("https://") || url.starts_with("http://"))) {
+                decision_handler.call((WKNavigationActionPolicy::Cancel,));
+                let background = !flags.contains(NSEventModifierFlags::Shift);
+                let _ = self.ivars().events.borrow().send(EngineEvent::OpenLink { url, from: self.ivars().tab_id.clone(), background });
+                return;
+            }
             if let (true, true, Some(url)) = (main_frame, from_extension, target.filter(|url| url.starts_with("https://") || url.starts_with("http://"))) {
                 decision_handler.call((WKNavigationActionPolicy::Cancel,));
                 let _ = self.ivars().events.borrow().send(EngineEvent::OpenInNewTab { url, from: None });
@@ -366,6 +378,7 @@ define_class!(
 
         #[unsafe(method(webView:didFinishNavigation:))]
         unsafe fn webView_didFinishNavigation(&self, web_view: &WKWebView, _navigation: Option<&WKNavigation>) {
+            EDITED.with_borrow_mut(|edited| edited.remove(&(std::ptr::from_ref(web_view) as usize)));
             self.emit_page(web_view, false);
         }
 
@@ -428,6 +441,17 @@ define_class!(
                 url: web_view.URL().and_then(|url| url.absoluteString()).map(|url| ns_string(&url)).unwrap_or_default(),
                 message: ns_string(&error.localizedDescription()),
             });
+        }
+
+        /// The page's process crashed or was killed: say so with a Reload link instead of leaving it blank.
+        #[unsafe(method(webViewWebContentProcessDidTerminate:))]
+        unsafe fn webViewWebContentProcessDidTerminate(&self, web_view: &WKWebView) {
+            let Some(url) = web_view.URL() else {
+                return;
+            };
+            let address = url.absoluteString().map(|url| ns_string(&url)).unwrap_or_default();
+            let html = NSString::from_str(&error_page("This Page Stopped Working", "A problem occurred with this webpage.", Some(("Reload", &address))));
+            let _: () = msg_send![web_view, _loadAlternateHTMLString: &*html, baseURL: &*url, forUnreachableURL: &*url];
         }
 
         /// Accepts a server certificate only for hosts the user chose to visit anyway; everything else is WebKit's call.
@@ -641,6 +665,13 @@ define_class!(
             message: &WKScriptMessage,
         ) {
             if ns_string(&message.name()) == "nxShortcut" {
+                // A popup shares its opener's handlers, so the view comes from the message, not this delegate.
+                if message.body().downcast_ref::<NSString>().is_some_and(|body| ns_string(body) == "edited") {
+                    if let Some(view) = message.webView() {
+                        EDITED.with_borrow_mut(|edited| edited.insert(Retained::as_ptr(&view) as usize));
+                    }
+                    return;
+                }
                 if let Some((window_no, shortcut)) = PENDING_PAGE_FIRST.take() {
                     send_event(window_no, EngineEvent::Shortcut(shortcut));
                 }
@@ -656,6 +687,18 @@ define_class!(
             message: &WKScriptMessage,
             reply_handler: &block2::DynBlock<dyn Fn(*mut AnyObject, *mut NSString)>,
         ) {
+            // The Chrome Web Store listing's button (`store.js`). The extension is the one the tab's address names.
+            if ns_string(&message.name()) == "nxStore" {
+                let url = message.webView().filter(|_| message.frameInfo().isMainFrame()).and_then(|view| view.URL()).and_then(|url| url.absoluteString()).map(|url| url.to_string());
+                let Some(id) = url.filter(|url| url.starts_with("https://")).and_then(|url| browser_extensions::store_id(&url)) else {
+                    return reply_json(reply_handler, "null");
+                };
+                let install = message.body().downcast_ref::<NSString>().is_some_and(|body| ns_string(body) == "install");
+                let request = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
+                SCRIPT_ASKS.with_borrow_mut(|asks| asks.insert(request, reply_handler.copy()));
+                let _ = self.ivars().events.borrow().send(EngineEvent::StoreButton { id, install, request });
+                return;
+            }
             // The frame's real origin, from WebKit: the page script could claim any.
             let origin = message.frameInfo().securityOrigin();
             let (protocol, host, port) = (ns_string(&origin.protocol()), ns_string(&origin.host()), origin.port());
@@ -669,7 +712,7 @@ define_class!(
             let origin = if default_port { format!("{protocol}://{host}") } else { format!("{protocol}://{host}:{port}") };
             // WebKit wants each reply handler called exactly once, so it waits here until the UI answers.
             let request = NEXT_ASK.fetch_add(1, Ordering::Relaxed);
-            PASSWORD_ASKS.with_borrow_mut(|asks| asks.insert(request, reply_handler.copy()));
+            SCRIPT_ASKS.with_borrow_mut(|asks| asks.insert(request, reply_handler.copy()));
             let _ = self.ivars().events.borrow().send(EngineEvent::Passwords {
                 tab_id: self.ivars().tab_id.clone(),
                 origin,
@@ -824,6 +867,10 @@ pub struct MacEngine {
     held_loads: HeldLoads,
     /// Tabs whose next page must not start media on its own (restored at launch or woken from suspension).
     hold_media: HashSet<String>,
+    /// Suspended tabs' back/forward lists and scroll positions (`interactionState`), restored when they wake.
+    saved_states: HashMap<String, Retained<AnyObject>>,
+    /// Closed tabs' pages (URL) and history, newest last, for ⇧⌘T to bring back with Back working.
+    closed_states: Vec<(String, Retained<AnyObject>)>,
     extensions: Extensions,
 }
 
@@ -870,6 +917,8 @@ impl MacEngine {
             cookie_used: HashSet::new(),
             held_loads: Rc::new(RefCell::new(HashMap::new())),
             hold_media: HashSet::new(),
+            saved_states: HashMap::new(),
+            closed_states: Vec::new(),
         }
     }
 
@@ -1149,6 +1198,44 @@ impl MacEngine {
         if let Some(window) = self.content.as_ref().and_then(|view| view.window()) {
             crate::popover::present_float(kind, self.window_no, &window, key, width, place, animate, content);
         }
+    }
+
+    /// A reopened closed tab (`tab_id`, now showing `url`) gets back the history it had when closed.
+    pub fn restore_closed(&mut self, url: &str, tab_id: &str) {
+        let Some(at) = self.closed_states.iter().rposition(|(closed, _)| closed == url) else {
+            return;
+        };
+        let (_, state) = self.closed_states.remove(at);
+        match self.tabs.get(tab_id) {
+            Some(live) => unsafe { live.view.setInteractionState(Some(&state)) },
+            None => {
+                self.saved_states.insert(tab_id.to_string(), state);
+            }
+        }
+    }
+
+    /// Downloads `url` with tab `tab_id`'s cookies (or any open page's), as Retry does; false with no page to use.
+    pub fn download(&self, tab_id: &str, url: &str) -> bool {
+        let (Some(live), Some(address)) = (self.tabs.get(tab_id).or_else(|| self.tabs.values().next()), NSURL::URLWithString(&NSString::from_str(url))) else {
+            return false;
+        };
+        let (events, tab) = (self.events_tx.clone(), tab_id.to_string());
+        let block = RcBlock::new(move |download: NonNull<WKDownload>| {
+            track_download(unsafe { download.as_ref() }, events.clone(), tab.clone(), None);
+        });
+        unsafe { live.view.startDownloadUsingRequest_completionHandler(&NSURLRequest::requestWithURL(&address), &block) };
+        true
+    }
+
+    /// Asks tab `tab_id`'s page whether it may close (its `beforeunload`, via Safari's private `_tryClose`).
+    /// `false`: the page is deciding, and sends `CloseTab` once it agrees (or after WebKit's timeout).
+    pub fn try_close(&self, tab_id: &str) -> bool {
+        self.tabs.get(tab_id).is_none_or(|live| unsafe { msg_send![&*live.view, _tryClose] })
+    }
+
+    /// Whether the user typed into tab `tab_id`'s current page, which suspending it would throw away.
+    pub fn has_edits(&self, tab_id: &str) -> bool {
+        self.tabs.get(tab_id).is_some_and(|live| EDITED.with_borrow(|edited| edited.contains(&(Retained::as_ptr(&live.view) as usize))))
     }
 
     /// Whether ⌘ is held now, for a click that opens in a new tab with it.
@@ -1456,9 +1543,9 @@ impl MacEngine {
         }
     }
 
-    /// Answers a password-script message with JSON (`null` when there is nothing to say).
-    pub fn answer_passwords(&mut self, request: u64, json: &str) {
-        if let Some(reply) = PASSWORD_ASKS.with_borrow_mut(|asks| asks.remove(&request)) {
+    /// Answers a password- or store-script message with JSON (`null` when there is nothing to say).
+    pub fn answer_script(&mut self, request: u64, json: &str) {
+        if let Some(reply) = SCRIPT_ASKS.with_borrow_mut(|asks| asks.remove(&request)) {
             reply_json(&reply, json);
         }
     }
@@ -2155,6 +2242,11 @@ impl WebEngine for MacEngine {
                     &key_world(mtm),
                     ns_string!("nxPasswords"),
                 );
+                view.configuration().userContentController().addScriptMessageHandlerWithReply_contentWorld_name(
+                    ProtocolObject::from_ref(&*delegate),
+                    &key_world(mtm),
+                    ns_string!("nxStore"),
+                );
                 add_key_script(&view.configuration().userContentController(), mtm);
                 // Extensions that load later add theirs to open pages themselves (`Extensions::load`).
                 add_connectable_script(&view, &self.extensions.connectable_patterns(), mtm);
@@ -2167,8 +2259,13 @@ impl WebEngine for MacEngine {
         if self.cookie_restore.remove(data_store_id) {
             self.begin_cookie_restore(data_store_id, &store);
         }
+        // A woken tab picks up its history and scroll position where it was suspended.
+        let restored = !adopted && self.saved_states.remove(tab_id).is_some_and(|state| {
+            unsafe { view.setInteractionState(Some(&state)) };
+            true
+        });
         // An adopted popup is already loading its page.
-        let held = adopted || self.held_loads.borrow_mut().get_mut(data_store_id).map(|loads| loads.push((view.clone(), url.to_string()))).is_some();
+        let held = restored || adopted || self.held_loads.borrow_mut().get_mut(data_store_id).map(|loads| loads.push((view.clone(), url.to_string()))).is_some();
         if !held {
             self.navigate(tab_id, url)?;
         }
@@ -2178,12 +2275,23 @@ impl WebEngine for MacEngine {
 
     fn close_tab(&mut self, tab_id: &str) {
         MUTED.with_borrow_mut(|muted| muted.remove(tab_id));
+        let state = self.saved_states.remove(tab_id).or_else(|| self.tabs.get(tab_id).and_then(|live| unsafe { live.view.interactionState() }));
+        let url = self.tabs.get(tab_id).and_then(|live| unsafe { live.view.URL() }).and_then(|url| url.absoluteString()).map(|url| ns_string(&url));
+        if let (Some(state), Some(url)) = (state, url) {
+            self.closed_states.push((url, state));
+            if self.closed_states.len() > 20 {
+                self.closed_states.remove(0);
+            }
+        }
         self.hold_media.remove(tab_id);
         self.extensions.closed(tab_id);
         self.drop_view(tab_id);
     }
 
     fn suspend_tab(&mut self, tab_id: &str) {
+        if let Some(state) = self.tabs.get(tab_id).and_then(|live| unsafe { live.view.interactionState() }) {
+            self.saved_states.insert(tab_id.to_string(), state);
+        }
         self.hold_media.insert(tab_id.to_string());
         self.extensions.suspended(tab_id);
         self.drop_view(tab_id);
@@ -2394,6 +2502,7 @@ impl WebEngine for MacEngine {
 impl MacEngine {
     fn drop_view(&mut self, tab_id: &str) {
         if let Some(live) = self.tabs.remove(tab_id) {
+            EDITED.with_borrow_mut(|edited| edited.remove(&(Retained::as_ptr(&live.view) as usize)));
             for key in OBSERVED_KEYS {
                 unsafe { NSObject::removeObserver_forKeyPath(&live.view, &live.delegate, &NSString::from_str(key)) };
             }
@@ -3214,6 +3323,13 @@ const KEY_FALLBACK_JS: &str = r#"addEventListener('keydown', (e) => {
   setTimeout(() => { if (!e.defaultPrevented) webkit.messageHandlers.nxShortcut.postMessage(''); }, 0);
 }, true);"#;
 
+/// Reports the first typing in a frame, so the tab isn't suspended with the text in it.
+const EDIT_WATCH_JS: &str = r#"addEventListener('input', (e) => {
+  if (!e.isTrusted || window.__nxEdited) return;
+  window.__nxEdited = true;
+  webkit.messageHandlers.nxShortcut.postMessage('edited');
+}, true);"#;
+
 fn key_world(mtm: MainThreadMarker) -> Retained<WKContentWorld> {
     unsafe { WKContentWorld::worldWithName(ns_string!("nxbrowser-keys"), mtm) }
 }
@@ -3250,6 +3366,16 @@ fn add_key_script(controller: &WKUserContentController, mtm: MainThreadMarker) {
             &key_world(mtm),
         )
     };
+    // Every frame, for typing in embedded editors.
+    let edits = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(EDIT_WATCH_JS),
+            WKUserScriptInjectionTime::AtDocumentStart,
+            false,
+            &key_world(mtm),
+        )
+    };
     // Every frame: sign-in forms often live in iframes. Fills stay per frame, as replies go back to the asker.
     let passwords = unsafe {
         WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
@@ -3260,9 +3386,20 @@ fn add_key_script(controller: &WKUserContentController, mtm: MainThreadMarker) {
             &key_world(mtm),
         )
     };
+    let store = unsafe {
+        WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+            WKUserScript::alloc(mtm),
+            &NSString::from_str(include_str!("store.js")),
+            WKUserScriptInjectionTime::AtDocumentEnd,
+            true,
+            &key_world(mtm),
+        )
+    };
     unsafe {
         controller.addUserScript(&script);
+        controller.addUserScript(&edits);
         controller.addUserScript(&passwords);
+        controller.addUserScript(&store);
     }
 }
 

@@ -29,6 +29,9 @@ pub(crate) struct SavePrompt {
 #[derive(Default)]
 pub(crate) struct PasswordState {
     pub(crate) prompt: Option<SavePrompt>,
+    /// An "Update password?" held until the sign-in looks successful: (tab, its URL when sent, when, prompt).
+    /// A mistyped password for a saved login would otherwise be one click from replacing the right one.
+    pending: Option<(String, String, Instant, SavePrompt)>,
     /// Login editor: `Some(None)` adds one, `Some(Some(id))` edits that login.
     pub(crate) edit: Option<Option<String>>,
     unlocked_until: Option<Instant>,
@@ -91,7 +94,7 @@ impl BrowserWindow {
     pub(crate) fn on_password_message(&mut self, tab_id: &str, origin: &str, request: u64, message: &str) {
         let profile = self.model.lock().tab_profile(tab_id).map(|profile| (profile.id.clone(), profile.is_private()));
         let (Ok(message), Some((profile_id, private))) = (serde_json::from_str::<PageMessage>(message), profile) else {
-            return self.engine.answer_passwords(request, "null");
+            return self.engine.answer_script(request, "null");
         };
         let (autofill, offer) = {
             let model = self.model.lock();
@@ -115,16 +118,17 @@ impl BrowserWindow {
             "generate" => serde_json::to_string(&passwords::generate()).unwrap_or_default(),
             "submit" => {
                 if offer && !private {
-                    self.offer_save(profile_id, origin, message);
+                    self.offer_save(tab_id, profile_id, origin, message);
                 }
                 "null".into()
             }
             _ => "null".into(),
         };
-        self.engine.answer_passwords(request, &reply);
+        self.engine.answer_script(request, &reply);
     }
 
-    fn offer_save(&mut self, profile_id: String, origin: &str, message: PageMessage) {
+    fn offer_save(&mut self, tab_id: &str, profile_id: String, origin: &str, message: PageMessage) {
+        let changing = message.new_password.as_ref().is_some_and(|p| !p.is_empty());
         let current = message.password;
         let password = message.new_password.filter(|p| !p.is_empty()).unwrap_or_else(|| current.clone());
         if password.is_empty() || self.model.lock().is_never_save(&profile_id, origin).unwrap_or(false) || !self.load_vault_key() {
@@ -146,9 +150,35 @@ impl BrowserWindow {
         let existing = existing.map(|login| login.id.clone());
         drop(model);
         let prompt = SavePrompt { profile_id, origin: origin.to_string(), username, password, existing };
+        if prompt.existing.is_some() && !changing {
+            let url = self.model.lock().tabs.iter().find(|tab| tab.id == tab_id).map(|tab| tab.url.clone()).unwrap_or_default();
+            self.passwords.pending = Some((tab_id.to_string(), url, Instant::now(), prompt));
+            return;
+        }
         // One prompt at a time: the newest submission is the one the user is looking at.
         self.passwords.prompt = Some(prompt);
         self.notify();
+    }
+
+    /// Shows a held "Update password?" once its tab moved on to another page (the sign-in went through);
+    /// drops it if the tab stays on the sign-in page. Returns whether anything changed.
+    pub(crate) fn promote_password_update(&mut self) -> bool {
+        let Some((tab_id, url, since, _)) = self.passwords.pending.as_ref() else {
+            return false;
+        };
+        let now = self.model.lock().tabs.iter().find(|tab| &tab.id == tab_id).map(|tab| tab.url.clone());
+        let page = |url: &str| url.split('#').next().unwrap_or_default().to_string();
+        match now {
+            Some(now) if page(&now) != page(url) => {
+                self.passwords.prompt = self.passwords.pending.take().map(|(_, _, _, prompt)| prompt);
+                true
+            }
+            Some(_) if since.elapsed() < std::time::Duration::from_secs(20) => false,
+            _ => {
+                self.passwords.pending = None;
+                false
+            }
+        }
     }
 
     /// "Save password for site?" under the title bar after a sign-in form is sent; it stays until answered.
@@ -457,6 +487,18 @@ impl BrowserWindow {
         self.notify();
     }
 
+    fn delete_login_now(&mut self, id: &str) {
+        let profile_id = self.manager_profile();
+        if let Err(error) = self.model.lock().delete_login(&profile_id, id) {
+            self.settings_note = Some(format!("Couldn't delete the password: {error}"));
+            return;
+        }
+        self.passwords.edit = None;
+        self.passwords.revealed.remove(id);
+        self.passwords.health.clear();
+        self.settings_note = Some("Password deleted".into());
+    }
+
     pub(crate) fn login_sheet(&self, pop: &mut Pop) -> Node {
         let id = self.passwords.edit.clone().flatten();
         let save = pop.act(|this| this.save_login_edit());
@@ -469,15 +511,8 @@ impl BrowserWindow {
         let mut buttons = Vec::new();
         if let Some(id) = id.clone() {
             let delete = pop.act(move |this| {
-                let profile_id = this.manager_profile();
-                if let Err(error) = this.model.lock().delete_login(&profile_id, &id) {
-                    this.settings_note = Some(format!("Couldn't delete the password: {error}"));
-                    return;
-                }
-                this.passwords.edit = None;
-                this.passwords.revealed.remove(&id);
-                this.passwords.health.clear();
-                this.settings_note = Some("Password deleted".into());
+                let id = id.clone();
+                this.ask_confirm("Delete this password?", "It's removed from this profile's saved passwords.", "Delete", move |this| this.delete_login_now(&id));
             });
             buttons.push(button("Delete", delete, Style::Danger, Key::None));
             buttons.push(Node::Spacer);

@@ -73,7 +73,23 @@ fn history_rows(entries: &[HistoryEntry], pop: &mut Pop) -> Vec<Node> {
         let url = entry.url.clone();
         let host = site_host(&entry.url);
         let name = if entry.title.is_empty() { host.clone() } else { entry.title.clone() };
-        rows.push(Node::Item {
+        let (remove, site) = (url.clone(), host.clone());
+        let menu = pop.act(move |this| {
+            let (remove, site) = (remove.clone(), site.clone());
+            let rows = vec![
+                crate::settings::menu_item("Remove from History", true, move |this| {
+                    let _ = this.model.lock().delete_history_url(&remove);
+                    this.notify();
+                }),
+                crate::settings::menu_item(format!("Remove All from {site}"), true, move |this| {
+                    let _ = this.model.lock().delete_history_site(&site);
+                    this.notify();
+                }),
+            ];
+            let (x, y) = this.engine.pointer().unwrap_or_default();
+            this.show_menu(rows, crate::geom::point(x as f32, y as f32));
+        });
+        rows.push(Node::Menu { action: menu, child: Box::new(Node::Item {
             height: f64::from(ROW_H),
             click: Some(pop.act(move |this| this.open_history_url(&url))),
             drag: None,
@@ -84,7 +100,7 @@ fn history_rows(entries: &[HistoryEntry], pop: &mut Pop) -> Vec<Node> {
                 title(host, 11., Weight::Regular, Ink::Secondary),
                 text(clock_label(entry.visited_at), 11., Weight::Regular, Ink::Secondary),
             ],
-        });
+        }) });
     }
     rows
 }

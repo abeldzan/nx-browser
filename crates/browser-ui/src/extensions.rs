@@ -197,7 +197,10 @@ impl BrowserWindow {
             on: false,
         });
         let remove = id.clone();
-        actions.push(Node::Tool { symbol: "trash", tip: "Remove", action: pop.act(move |this| this.remove_extension(&remove)), on: false });
+        actions.push(Node::Tool { symbol: "trash", tip: "Remove", action: pop.act(move |this| {
+            let remove = remove.clone();
+            this.ask_confirm("Remove this extension?", "Its settings and data are deleted too.", "Remove", move |this| this.remove_extension(&remove));
+        }), on: false });
         let mut children = vec![
             if enabled { icon } else { Node::Faded(Box::new(icon)) },
             Node::Column { gap: 2., pad: (0., 0.), children: vec![title(name, 13., Weight::Medium, if enabled { Ink::Primary } else { Ink::Secondary }), detail] },
@@ -275,11 +278,20 @@ impl BrowserWindow {
 
     /// The store id when the active page is a Chrome Web Store listing not yet installed.
     pub(crate) fn store_page_id(&self) -> Option<String> {
-        let model = self.model.lock();
-        let url = model.active_tab()?.url.clone();
+        let url = self.model.lock().active_tab()?.url.clone();
         let id = store_id(&url).filter(|_| url.contains("://"))?;
-        let installed = model.extensions.iter().any(|extension| extension.id == id) || self.installing.contains(&id);
-        (!installed).then_some(id)
+        (self.store_state(&id) == "available").then_some(id)
+    }
+
+    /// Where store extension `id` stands in this window's profile, as the listing's button shows it (`store.js`).
+    pub(crate) fn store_state(&self, id: &str) -> &'static str {
+        if self.installing.iter().any(|pending| pending == id) {
+            "installing"
+        } else if self.model.lock().extensions.iter().any(|extension| extension.id == id) {
+            "installed"
+        } else {
+            "available"
+        }
     }
 }
 

@@ -32,6 +32,16 @@ mod frames;
 mod shelf;
 use frames::{DragItem, NativeInput};
 
+#[derive(Clone)]
+pub(crate) struct Confirm {
+    title: String,
+    detail: String,
+    action: &'static str,
+    /// Red for destroying something; the accent colour for going ahead (adding an extension).
+    danger: bool,
+    run: Rc<dyn Fn(&mut BrowserWindow)>,
+}
+
 pub struct BrowserWindow {
     pub(crate) model: WindowModel,
     /// Space chip being dragged, so a release outside the window can open it in its own.
@@ -69,6 +79,8 @@ pub struct BrowserWindow {
     pub(crate) settings_note: Option<String>,
     pub(crate) settings_profile: Option<String>,
     pub(crate) delete_prompt: Option<String>,
+    /// "Are you sure?" before a destructive action; see `ask_confirm`.
+    pub(crate) confirm: Option<Confirm>,
     /// Bounds of open modal cards this frame; web pages are cut out beneath them.
     /// Open overlays this frame (bounds, corner radius); web pages are cut out beneath them.
     pub(crate) overlay_rects: Vec<(LogicalRect, f64)>,
@@ -356,6 +368,7 @@ impl BrowserWindow {
             settings_note: None,
             settings_profile: None,
             delete_prompt: None,
+            confirm: None,
             overlay_rects: Vec::new(),
             menu_actions: Vec::new(),
             popover: None,
@@ -502,8 +515,8 @@ impl BrowserWindow {
             changed = true;
             self.installing.retain(|pending| pending != &id);
             match result {
-                Ok(path) => self.add_extension(&id, &path, "store"),
-                Err(error) => self.status = format!("Install failed: {error}"),
+                Ok(path) => self.approve_extension(id, path, "store"),
+                Err(error) => self.status = install_error(&error),
             }
         }
         if self.model.detached.is_some() {
@@ -569,7 +582,7 @@ impl BrowserWindow {
             if let Some(url) = view.open_url.take() {
                 links.push((tab.id.clone(), url));
             }
-            if view.exited {
+            if view.exited && !view.keep_open {
                 exited.push(tab.id.clone());
                 continue;
             }
@@ -620,6 +633,7 @@ impl BrowserWindow {
         for event in events {
             self.on_event(event);
         }
+        changed |= self.promote_password_update();
         let suspend = self.model.lock().tabs_due_for_suspension();
         if suspend.is_empty() {
             return changed;
@@ -632,8 +646,8 @@ impl BrowserWindow {
             let hidden = entry.is_some_and(|chrome| chrome.minimized) || (maximized && !entry.is_some_and(|chrome| chrome.maximized)) || !self.is_front(&tab_id);
             let popup_in_front = self.openers.iter().any(|(child, opener)| opener == &tab_id && self.is_front(child));
             let mut model = self.model.lock();
-            // Audible or capturing tabs stay live so background audio and calls don't cut out.
-            let busy = self.playing.contains(&tab_id) || self.capturing.contains_key(&tab_id);
+            // Audible or capturing tabs stay live so background audio and calls don't cut out; edited ones keep their text.
+            let busy = self.playing.contains(&tab_id) || self.capturing.contains_key(&tab_id) || self.engine.has_edits(&tab_id);
             if hidden && !popup_in_front && !busy {
                 changed |= model.mark_suspended(&tab_id).is_ok();
             } else {
@@ -690,10 +704,14 @@ impl BrowserWindow {
             EngineEvent::DownloadDone { download, bytes, error } => {
                 // Unknown ids are downloads cancelled before they were recorded.
                 if let Some((id, path)) = self.web_downloads.remove(&download) {
-                    let status = error.map_or_else(|| "done".to_string(), |error| format!("error: {error}"));
+                    let status = error.as_ref().map_or_else(|| "done".to_string(), |error| format!("error: {error}"));
                     self.download_progress.insert(id.clone(), (bytes, Some(bytes)));
                     let _ = self.model.lock().update_download(&id, &status, &path);
-                    self.status = format!("Download {status}");
+                    let name = std::path::Path::new(&path).file_name().map_or_else(|| "Download".to_string(), |name| format!("“{}”", name.to_string_lossy()));
+                    self.status = match error {
+                        None => format!("{name} downloaded"),
+                        Some(_) => format!("{name} couldn't be downloaded"),
+                    };
                 }
             }
             EngineEvent::Screenshot { path, error } => {
@@ -717,8 +735,8 @@ impl BrowserWindow {
             }
             EngineEvent::Passwords { tab_id, origin, request, message } => self.on_password_message(&tab_id, &origin, request, &message),
             EngineEvent::OpenInNewTab { url, from } => {
-                // `chrome.sidePanel.open()` arrives here as a plain `tabs.create` of the panel page.
-                let panel = self.ext_meta.keys().find(|id| self.panel_url(id).as_deref() == Some(url.as_str())).cloned();
+                // `chrome.sidePanel.open()` arrives here as a `tabs.create` the engine knows for a panel.
+                let panel = self.engine.extensions().panel_owner(&url);
                 // A side panel's links get a regular window, not a tab squeezed into the panel.
                 let from = from.filter(|id| !self.chrome.get(id).is_some_and(|chrome| chrome.panel.is_some()));
                 match (panel, from) {
@@ -829,10 +847,22 @@ impl BrowserWindow {
                 }
             }
             EngineEvent::PopoverText { field, text } => {
+                let grew = self.popover_texts.get(&field).is_none_or(|old| text.len() > old.len());
                 self.popover_texts.insert(field, text);
                 if field == crate::native::HOME_QUERY || field == crate::native::ADDRESS_QUERY {
                     self.suggestion = None;
                     self.update_suggestions(self.typed(field));
+                    // Typing (not deleting) a site's start picks the site, so Enter goes there instead of searching.
+                    if grew {
+                        let typed = self.typed(field);
+                        let site = host_completion(&typed, self.suggestions.iter().filter(|(_, _, search)| !search).map(|(url, _, _)| url.as_str()));
+                        if let Some(site) = site {
+                            let host = site.split("://").nth(1).unwrap_or_default().trim_end_matches('/').to_string();
+                            self.suggestions.retain(|(url, _, _)| *url != site);
+                            self.suggestions.insert(0, (site, host, false));
+                            self.suggestion = Some(0);
+                        }
+                    }
                 }
                 if field == crate::native::PALETTE_QUERY {
                     self.palette_index = 0;
@@ -867,6 +897,12 @@ impl BrowserWindow {
                 self.ext_prompts.push((prompt, id, request));
                 self.popover = Some(Popover::Extensions);
             }
+            EngineEvent::StoreButton { id, install, request } => {
+                if install && self.store_state(&id) == "available" {
+                    self.install_from_store(id.clone());
+                }
+                self.engine.answer_script(request, &format!("\"{}\"", self.store_state(&id)));
+            }
             EngineEvent::ExtensionQuery { query, store, request } => {
                 let answer = {
                     let model = self.model.lock();
@@ -880,7 +916,8 @@ impl BrowserWindow {
                 self.engine.extensions().answer_query(query, answer);
             }
             EngineEvent::ActivateTab { tab_id } => self.focus_window(&tab_id),
-            EngineEvent::CloseTab { tab_id } => self.close_tabs(vec![tab_id]),
+            // The page agreed to close (or closed itself): don't ask it again.
+            EngineEvent::CloseTab { tab_id } => self.close_tabs_now(vec![tab_id]),
             EngineEvent::LinkDrag { at } => {
                 self.link_hover = at;
                 if at.is_none() {
@@ -893,6 +930,12 @@ impl BrowserWindow {
                 self.drop_link(&url, at);
             }
             EngineEvent::Peek { url } => self.open_peek(&url),
+            EngineEvent::OpenLink { url, from, background } => {
+                self.open_from(&from, &url);
+                if background {
+                    self.focus_window(&from);
+                }
+            }
             EngineEvent::Audio { tab_id, playing } => {
                 if playing { self.playing.insert(tab_id) } else { self.playing.remove(&tab_id) };
                 self.notify();
@@ -939,7 +982,7 @@ impl BrowserWindow {
             Shortcut::Bookmark => self.bookmark(),
             Shortcut::Settings => self.toggle_settings(),
             Shortcut::ReopenTab => match self.with_model(|model| model.reopen_closed()) {
-                Ok(Some(id)) => self.focus_window(&id),
+                Ok(Some(id)) => self.reopened(&id),
                 _ => self.status = "No recently closed tabs".into(),
             },
             Shortcut::ZoomIn => self.zoom(1),
@@ -1170,6 +1213,20 @@ impl BrowserWindow {
         }
     }
 
+    /// Shows what a downloaded extension may do before adding it.
+    // shortcut: a declined download stays in the extensions folder until the next install of it overwrites it.
+    fn approve_extension(&mut self, id: String, path: std::path::PathBuf, source: &'static str) {
+        let manifest = match read_manifest(&path) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                self.status = format!("Not an extension: {error}");
+                return;
+            }
+        };
+        let summary = browser_extensions::install_summary(&manifest.permissions);
+        self.ask_approve(format!("Add “{}”?", manifest.name), summary, "Add Extension", move |this| this.add_extension(&id, &path, source));
+    }
+
     fn add_extension(&mut self, id: &str, path: &std::path::Path, source: &str) {
         let manifest = match read_manifest(path) {
             Ok(manifest) => manifest,
@@ -1219,7 +1276,14 @@ impl BrowserWindow {
                 if path.is_file() {
                     this.install_package(&path);
                 } else if path.join("manifest.json").is_file() {
-                    this.add_extension(&local_id(&path), &path, "unpacked");
+                    let id = local_id(&path);
+                    // A manifest `key` can name any extension's id; one installed from elsewhere keeps its storage and native hosts.
+                    let taken = this.model.lock().installed_extensions().unwrap_or_default().into_iter().any(|(other, at, _)| other == id && at != path);
+                    if taken {
+                        this.status = "An extension with this id is already installed; remove it first".into();
+                    } else {
+                        this.add_extension(&id, &path, "unpacked");
+                    }
                 } else {
                     this.status = "That folder has no manifest.json".into();
                 }
@@ -1239,7 +1303,7 @@ impl BrowserWindow {
             Ok((id, dest))
         });
         match installed {
-            Ok((id, dest)) => self.add_extension(&id, &dest, "file"),
+            Ok((id, dest)) => self.approve_extension(id, dest, "file"),
             Err(error) => self.status = format!("Could not install that file: {error:#}"),
         }
     }
@@ -1286,8 +1350,8 @@ impl BrowserWindow {
         let (x, y) = (f64::from(at.x), f64::from(at.y));
         let anchor = if self.model.detached.is_some() { [x - 13., 0., 26., f64::from(self.titlebar_h())] } else { [x - 13., y - 13., 26., 26.] };
         if !self.engine.extensions().perform_action(id, &store, tab.as_deref(), anchor) {
-            // No page to click on: a panel needs none, so it opens anyway.
-            match panel {
+            // No page to click on (a built-in page, or the panel itself): a panel needs none, so it opens or comes forward.
+            match panel.or_else(|| self.open_panel(id).map(|(_, url)| url)) {
                 Some(url) => self.open_extension_panel(id, &url),
                 None => {
                     self.status = format!("Open a website to use {}", meta.name);
@@ -1334,14 +1398,10 @@ impl BrowserWindow {
     /// A side panel: a narrow window docked right, titled with just the extension. One per space.
     fn open_extension_panel(&mut self, id: &str, url: &str) {
         self.engine.extensions().panel_shown(url);
-        let open = self
-            .model
-            .lock()
-            .session_tabs()
-            .into_iter()
-            .find(|tab| self.chrome.get(&tab.id).is_some_and(|chrome| chrome.panel.as_deref() == Some(id)))
-            .map(|tab| tab.id.clone());
-        let Some(tab_id) = open.or_else(|| self.with_model(|model| model.create_tab(url)).ok()) else {
+        let open = self.open_panel(id);
+        // One panel per extension, so another of its pages (Claude's is per tab: `?tabId=`) loads in the open one.
+        let other_page = open.as_ref().is_some_and(|(_, shown)| shown != url);
+        let Some(tab_id) = open.map(|(tab_id, _)| tab_id).or_else(|| self.with_model(|model| model.create_tab(url)).ok()) else {
             return;
         };
         let entry = self.chrome.entry(tab_id.clone()).or_default();
@@ -1352,6 +1412,15 @@ impl BrowserWindow {
             }
         }
         self.focus_window(&tab_id);
+        if other_page {
+            self.with_model(|model| { let _ = model.navigate_active(url); });
+        }
+    }
+
+    /// The extension's docked panel in this space, as its tab id and page.
+    fn open_panel(&self, id: &str) -> Option<(String, String)> {
+        let model = self.model.lock();
+        model.session_tabs().into_iter().find(|tab| self.chrome.get(&tab.id).is_some_and(|chrome| chrome.panel.as_deref() == Some(id))).map(|tab| (tab.id.clone(), tab.url.clone()))
     }
 
     pub(crate) fn apply_settings(&mut self) {
@@ -1368,7 +1437,7 @@ impl BrowserWindow {
             page_font: if settings.ui_font_pages { settings.ui_font.clone() } else { String::new() },
         });
         self.engine.set_shortcuts(if self.recording.is_some() { Vec::new() } else { crate::shortcuts::keymap(&settings) });
-        self.reduce_motion = settings.reduce_motion;
+        self.reduce_motion = settings.reduce_motion || browser_engine_macos::system_reduce_motion();
         // set_settings reset every page to the default zoom.
         let tabs = self.model.lock().tabs.iter().map(|tab| (tab.id.clone(), tab.url.clone())).collect::<Vec<_>>();
         for (id, url) in tabs.iter().filter(|(_, url)| is_web(url)) {
@@ -1410,7 +1479,36 @@ impl BrowserWindow {
     }
 
     /// Closes tabs; a whole window shrinks away first, then its tabs close.
+    /// Closes tabs whose pages agree now; one with a "Leave page?" handler asks first and closes via `CloseTab`.
+    /// Shows a tab ⇧⌘T brought back, with the Back history it had.
+    pub(crate) fn reopened(&mut self, id: &str) {
+        let url = self.model.lock().tabs.iter().find(|tab| tab.id == id).map(|tab| tab.url.clone());
+        if let Some(url) = url {
+            self.engine.restore_closed(&url, id);
+        }
+        self.focus_window(id);
+    }
+
+    /// A terminal running a program (not just its shell) asks first.
     pub(crate) fn close_tabs(&mut self, ids: Vec<String>) {
+        let running = ids.iter().find_map(|id| terminal::get(id).and_then(|view| view.try_borrow().ok()?.running()));
+        match running {
+            Some(program) => self.ask_confirm(
+                format!("Stop “{program}”?"),
+                "Closing the terminal ends what's running in it.",
+                "Close",
+                move |this| this.close_pages(ids.clone()),
+            ),
+            None => self.close_pages(ids),
+        }
+    }
+
+    fn close_pages(&mut self, ids: Vec<String>) {
+        let ids = ids.into_iter().filter(|id| self.engine.try_close(id)).collect();
+        self.close_tabs_now(ids);
+    }
+
+    fn close_tabs_now(&mut self, ids: Vec<String>) {
         let Some(first) = ids.first() else {
             return;
         };
@@ -1614,7 +1712,7 @@ impl BrowserWindow {
     /// Gives keys to the active tab's content: its web page, or its terminal on the next render.
     /// A chrome modal is open: pages are dimmed, take no clicks and must not take keys.
     fn modal_open(&self) -> bool {
-        self.settings_open || self.popover == Some(Popover::Extensions) || self.delete_prompt.is_some() || self.new_profile.is_some() || self.history_modal || self.ext_logs.is_some() || self.bookmark_edit.is_some() || self.passwords.edit.is_some() || !self.pending_links.is_empty()
+        self.settings_open || self.popover == Some(Popover::Extensions) || self.delete_prompt.is_some() || self.confirm.is_some() || self.new_profile.is_some() || self.history_modal || self.ext_logs.is_some() || self.bookmark_edit.is_some() || self.passwords.edit.is_some() || !self.pending_links.is_empty()
     }
 
     pub(crate) fn focus_active_content(&mut self) {
@@ -1694,7 +1792,7 @@ impl BrowserWindow {
     fn sync_sheet(&mut self) {
         let mut pop = crate::native::Pop::sheet();
         // Checked top down, in the order the dialogs used to stack.
-        let page = self.dialog_sheet(&mut pop).or_else(|| self.permission_sheet(&mut pop));
+        let page = self.dialog_sheet(&mut pop).or_else(|| self.permission_sheet(&mut pop)).or_else(|| self.confirm_sheet(&mut pop));
         let open = if let Some((key, content)) = page {
             Some((key, 400., content))
         } else if let Some(edit) = self.passwords.edit.clone() {
@@ -1726,6 +1824,34 @@ impl BrowserWindow {
             }
             None => self.engine.close_sheet(),
         }
+    }
+
+    /// Asks "`title`" with `detail` before running `run`, which the `action` button confirms.
+    pub(crate) fn ask_confirm(&mut self, title: impl Into<String>, detail: impl Into<String>, action: &'static str, run: impl Fn(&mut BrowserWindow) + 'static) {
+        self.confirm = Some(Confirm { title: title.into(), detail: detail.into(), action, danger: true, run: Rc::new(run) });
+        self.notify();
+    }
+
+    /// Like `ask_confirm` for an action that adds rather than destroys.
+    pub(crate) fn ask_approve(&mut self, title: impl Into<String>, detail: impl Into<String>, action: &'static str, run: impl Fn(&mut BrowserWindow) + 'static) {
+        self.confirm = Some(Confirm { title: title.into(), detail: detail.into(), action, danger: false, run: Rc::new(run) });
+        self.notify();
+    }
+
+    fn confirm_sheet(&self, pop: &mut crate::native::Pop) -> Option<(String, crate::native::Node)> {
+        use crate::native::{button, para, sheet, Ink, Key, Style};
+        let Confirm { title, detail, action, danger, run } = self.confirm.clone()?;
+        let cancel = pop.act(|this| {
+            this.confirm = None;
+            this.notify();
+        });
+        let ok = pop.act(move |this| {
+            this.confirm = None;
+            run(this);
+            this.notify();
+        });
+        let body = vec![para(detail, 13., Ink::Secondary)];
+        Some((format!("confirm:{title}"), sheet(title, body, vec![button("Cancel", cancel, Style::Plain, Key::Escape), button(action, ok, if danger { Style::Danger } else { Style::Primary }, Key::Return)])))
     }
 
     /// Shows the settings window while settings are open, or updates it; closes it once they're not.
@@ -2246,6 +2372,9 @@ impl BrowserWindow {
         self.scheduled.set(false);
         self.attach();
         self.run_native_input();
+        if self.self_test.is_none() {
+            self.end_lost_drags();
+        }
         self.overlay_rects.clear();
         self.space_chips.clear();
         self.rail_badges.clear();
@@ -2385,6 +2514,10 @@ impl BrowserWindow {
     fn step_motion(&mut self) {
         if self.status != self.toast.0 {
             self.toast = (self.status.clone(), Instant::now());
+        } else if !self.status.is_empty() && self.toast.1.elapsed() >= TOAST_LIFE {
+            // Gone from screen: the same message set again (a second failed install) shows again.
+            self.status.clear();
+            self.toast.0.clear();
         }
         let progress = self.active_tab_id().and_then(|id| self.engine.progress(&id));
         match progress {
@@ -4089,20 +4222,23 @@ impl BrowserWindow {
             _ => "your camera",
         };
         let host = origin.split("://").nth(1).unwrap_or(&origin).to_string();
-        let mut answer = |allow: bool| {
+        let mut answer = |allow: bool, remember: bool| {
             let (origin, kind) = (origin.clone(), kind.clone());
             pop.act(move |this| {
-                let _ = this.model.lock().set_permission(&origin, &kind, if allow { "allow" } else { "deny" });
-                this.sync_permissions();
+                if remember {
+                    let _ = this.model.lock().set_permission(&origin, &kind, if allow { "allow" } else { "deny" });
+                    this.sync_permissions();
+                }
                 this.engine.answer_permission(request, allow);
                 this.permission = None;
             })
         };
-        let (deny, allow) = (answer(false), answer(true));
+        // Esc refuses only this request; "Don't Allow" is remembered, as Allow is.
+        let (dismiss, deny, allow) = (answer(false, false), answer(false, true), answer(true, true));
         let content = sheet(
             format!("{host} wants to use {what}."),
             Vec::new(),
-            vec![button("Don't Allow", deny, Style::Plain, Key::Escape), button("Allow", allow, Style::Primary, Key::Return)],
+            vec![button("Not Now", dismiss, Style::Plain, Key::Escape), button("Don't Allow", deny, Style::Plain, Key::None), button("Allow", allow, Style::Primary, Key::Return)],
         );
         Some((format!("permission:{request}"), content))
     }
@@ -4787,6 +4923,33 @@ pub(crate) fn favicon_path(host: &str) -> std::path::PathBuf {
 }
 
 /// A new tab: shown as the native new-tab page, its web view kept hidden until it navigates.
+/// A store install's error in words a user can act on; the raw text stays for anything unexpected.
+fn install_error(error: &str) -> String {
+    if error.contains("returned nothing") {
+        "This extension isn't available from the Chrome Web Store. It may have been removed.".into()
+    } else if error.starts_with("download from the Chrome Web Store") {
+        "Couldn't reach the Chrome Web Store. Check your connection and try again.".into()
+    } else if error.contains("CRX") || error.contains("archive") {
+        "The Chrome Web Store sent a package NxBrowser can't open.".into()
+    } else {
+        format!("Couldn't install the extension: {error}")
+    }
+}
+
+/// Safari-style address completion: the site (scheme and host) of the first visited URL whose host, without
+/// `www.`, starts with `typed`. Only for a bare word like "githu"; anything with a space or path is meant as typed.
+fn host_completion<'a>(typed: &str, urls: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let typed = typed.trim().to_lowercase();
+    if typed.is_empty() || typed.contains([' ', '/', ':']) {
+        return None;
+    }
+    urls.into_iter().find_map(|url| {
+        let (scheme, rest) = url.split_once("://").filter(|(scheme, _)| *scheme == "https" || *scheme == "http")?;
+        let host = rest.split(['/', '?', '#']).next()?.to_lowercase();
+        (host.starts_with(&typed) || host.trim_start_matches("www.").starts_with(&typed)).then(|| format!("{scheme}://{host}/"))
+    })
+}
+
 pub(crate) fn is_blank(url: &str) -> bool {
     url.is_empty() || url == "about:blank" || url == "nxbrowser://home"
 }
@@ -4935,6 +5098,18 @@ pub(crate) fn rail_mark(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completes_hosts_only_for_bare_words() {
+        let urls = ["https://www.github.com/rust/issues", "http://gitlab.example/"];
+        assert_eq!(host_completion("githu", urls).as_deref(), Some("https://www.github.com/"));
+        assert_eq!(host_completion("GitL", urls).as_deref(), Some("http://gitlab.example/"));
+        assert_eq!(host_completion("www.git", urls).as_deref(), Some("https://www.github.com/"));
+        assert_eq!(host_completion("rust", urls), None);
+        assert_eq!(host_completion("git hub", urls), None);
+        assert_eq!(host_completion("github.com/x", urls), None);
+        assert_eq!(host_completion("", urls), None);
+    }
 
     #[test]
     fn colours_parse_and_convert() {

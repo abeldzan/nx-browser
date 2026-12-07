@@ -30,6 +30,8 @@ use objc2_web_kit::{
 };
 
 pub const SCHEME: &str = "webkit-extension://";
+/// What the polyfill's `sidePanel.open` puts before its page in the `tabs.create` it makes, so the page docks as a panel.
+const PANEL_REQUEST: &str = "nxbrowser://side-panel#";
 
 type TabReply = RcBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionTab>, *mut NSError)>;
 type WindowReply = RcBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionWindow>, *mut NSError)>;
@@ -56,6 +58,18 @@ enum Prompt {
     Patterns(RcBlock<dyn Fn(NonNull<NSSet<WKWebExtensionMatchPattern>>, *mut NSDate)>, Retained<NSSet<WKWebExtensionMatchPattern>>),
 }
 
+impl Prompt {
+    /// Grants nothing; WebKit raises if a reply block is dropped uncalled.
+    fn deny(self) {
+        let none = std::ptr::null_mut();
+        match self {
+            Prompt::Permissions(reply, _) => reply.call((NonNull::from(&*NSSet::new()), none)),
+            Prompt::Urls(reply, _) => reply.call((NonNull::from(&*NSSet::new()), none)),
+            Prompt::Patterns(reply, _) => reply.call((NonNull::from(&*NSSet::new()), none)),
+        }
+    }
+}
+
 struct Profile {
     controller: Retained<WKWebExtensionController>,
     _delegate: Retained<NxExtDelegate>,
@@ -80,10 +94,13 @@ struct State {
     tabs: Vec<Retained<NxExtTab>>,
     active: Option<String>,
     /// Pending prompts with the profile and extension they are for.
-    prompts: HashMap<u64, (String, String, Prompt)>,
+    prompts: HashMap<u64, (String, String, String, Prompt)>,
     next_prompt: u64,
     /// `tabs.create` and `windows.create` replies waiting for the UI to open a tab at that URL.
     pending_tabs: Vec<Pending>,
+    /// Pages the polyfill's `sidePanel.open` asked for (`PANEL_REQUEST`): the UI docks them, and they aren't tabs.
+    // shortcut: kept until quit, one short URL per page asked for; prune on close if extensions vary them a lot.
+    panels: std::collections::HashSet<String>,
     /// Where the last clicked action button sits, in window points from the top left: x, y, width, height.
     anchor: [f64; 4],
     /// UI delegate of the open popup's page; WebKit holds delegates weakly.
@@ -94,6 +111,10 @@ struct State {
     icons: HashMap<(String, String, Option<String>), Option<PathBuf>>,
     /// Prints each new extension error to stderr; the extensions panel only shows the first, truncated.
     _errors_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    /// Requests the user denied this run, as (store, extension, request text): asked again, they're denied quietly.
+    denied: std::collections::HashSet<(String, String, String)>,
+    /// Why an extension couldn't be read or started, by id; shown on its row instead of looking installed.
+    failures: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -113,11 +134,14 @@ impl Extensions {
             prompts: HashMap::new(),
             next_prompt: 1,
             pending_tabs: Vec::new(),
+            panels: Default::default(),
             anchor: [0.0; 4],
             popup_ui: None,
             early_popup: None,
             icons: HashMap::new(),
             _errors_observer: observe_errors(),
+            failures: HashMap::new(),
+            denied: std::collections::HashSet::new(),
         }));
         CURRENT.with(|current| *current.borrow_mut() = Rc::downgrade(&shared));
         Self(shared)
@@ -193,6 +217,7 @@ impl Extensions {
             }
             if let Some(extension) = unsafe { Retained::retain(extension) } {
                 let patterns = connectable_patterns(&extension);
+                shared.borrow_mut().failures.remove(&id);
                 shared.borrow_mut().parsed.insert(id.clone(), extension);
                 let stores = shared.borrow().profiles.keys().cloned().collect::<Vec<_>>();
                 for store in stores {
@@ -206,6 +231,7 @@ impl Extensions {
             } else if !error.is_null() {
                 let message = error_text(unsafe { &*error });
                 eprintln!("extension {id} failed to load: {message}");
+                shared.borrow_mut().failures.insert(id.clone(), format!("Couldn't be read: {message}"));
             }
             let _ = events.send(EngineEvent::ExtensionChanged { id: id.clone() });
         });
@@ -217,6 +243,7 @@ impl Extensions {
             let mut state = self.0.borrow_mut();
             state.wanted.remove(id);
             state.parsed.remove(id);
+            state.failures.remove(id);
             state.keep_alive.remove(id);
             state.icons.retain(|(icon_id, ..), _| icon_id != id);
             state
@@ -244,7 +271,8 @@ impl Extensions {
         for context in contexts {
             errors.extend(unsafe { context.errors() }.to_vec());
         }
-        let mut messages = errors.iter().map(|error| error_text(error)).collect::<Vec<_>>();
+        let failure = self.0.borrow().failures.get(id).cloned();
+        let mut messages = failure.into_iter().chain(errors.iter().map(|error| error_text(error))).collect::<Vec<_>>();
         messages.dedup();
         messages
     }
@@ -385,9 +413,12 @@ impl Extensions {
     }
 
     pub fn answer_prompt(&self, prompt: u64, allow: bool) {
-        let Some((store, id, prompt)) = self.0.borrow_mut().prompts.remove(&prompt) else {
+        let Some((store, id, request, prompt)) = self.0.borrow_mut().prompts.remove(&prompt) else {
             return;
         };
+        if !allow {
+            self.0.borrow_mut().denied.insert((store.clone(), id.clone(), request));
+        }
         let none = std::ptr::null_mut();
         let granted = match prompt {
             Prompt::Permissions(reply, asked) => {
@@ -536,7 +567,18 @@ impl Extensions {
         }
     }
 
+    /// The extension whose `sidePanel.open` asked for this page, if one did.
+    pub fn panel_owner(&self, url: &str) -> Option<String> {
+        if !self.0.borrow().panels.contains(url) {
+            return None;
+        }
+        url.strip_prefix(SCHEME)?.split('/').next().map(str::to_string)
+    }
+
     fn is_side_panel(&self, url: &str, store_id: &str) -> bool {
+        if self.0.borrow().panels.contains(url) {
+            return true;
+        }
         let Some(context) = url.strip_prefix(SCHEME).and_then(|rest| rest.split('/').next()).and_then(|id| self.context(id, store_id)) else {
             return false;
         };
@@ -659,7 +701,10 @@ fn load_context(shared: &Rc<RefCell<State>>, store_id: &str, id: &str) {
         }
     }
     if let Err(error) = unsafe { controller.loadExtensionContext_error(&context) } {
-        eprintln!("extension {id} did not start: {}", error_text(&error));
+        let message = error_text(&error);
+        eprintln!("extension {id} did not start: {message}");
+        shared.borrow_mut().failures.insert(id.to_string(), format!("Couldn't start: {message}"));
+        let _ = shared.borrow().events.send(EngineEvent::ExtensionChanged { id: id.to_string() });
         return;
     }
     // Borrow released first: creating the page calls into WebKit, which may call back into the delegate.
@@ -877,9 +922,13 @@ fn queue_prompt(shared: &Weak<RefCell<State>>, store: &str, context: &WKWebExten
         return;
     };
     let mut state = state.borrow_mut();
+    if state.denied.contains(&(store.to_string(), context_id(context), request.clone())) {
+        drop(state);
+        return prompt.deny();
+    }
     let key = state.next_prompt;
     state.next_prompt += 1;
-    state.prompts.insert(key, (store.to_string(), context_id(context), prompt));
+    state.prompts.insert(key, (store.to_string(), context_id(context), request.clone(), prompt));
     let _ = state.events.send(EngineEvent::ExtensionPrompt { prompt: key, id: context_id(context), request });
 }
 
@@ -1246,15 +1295,23 @@ define_class!(
             &self,
             _controller: &WKWebExtensionController,
             configuration: &WKWebExtensionTabConfiguration,
-            _context: &WKWebExtensionContext,
+            context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(*mut ProtocolObject<dyn WKWebExtensionTab>, *mut NSError)>,
         ) {
-            let url = url_string(unsafe { configuration.url() }).unwrap_or_else(|| "nxbrowser://home".into());
+            let mut url = url_string(unsafe { configuration.url() }).unwrap_or_else(|| "nxbrowser://home".into());
             let Some(shared) = self.ivars().shared.upgrade() else {
                 return;
             };
-            // Built-in pages are not tabs to extensions, so no tab will ever answer.
-            if url.starts_with("nxbrowser://") {
+            if let Some(page) = url.strip_prefix(PANEL_REQUEST) {
+                // Only the extension's own pages dock as its panel.
+                if !page.starts_with(&format!("{SCHEME}{}/", context_id(context))) {
+                    return reply.call((std::ptr::null_mut(), Retained::as_ptr(&ns_error("Invalid side panel path.")) as *mut _));
+                }
+                url = page.to_string();
+                shared.borrow_mut().panels.insert(url.clone());
+            }
+            // Built-in pages and side panels are not tabs to extensions, so no tab will ever answer.
+            if url.starts_with("nxbrowser://") || shared.borrow().panels.contains(&url) {
                 reply.call((std::ptr::null_mut(), std::ptr::null_mut()));
             } else {
                 shared.borrow_mut().pending_tabs.push(Pending { url: url.clone(), reply: Reply::Tab(reply.copy()), window: None });
@@ -1314,7 +1371,7 @@ define_class!(
             context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(NonNull<NSSet<WKWebExtensionPermission>>, *mut NSDate)>,
         ) {
-            let request = permissions.iter().map(|permission| permission.to_string()).collect::<Vec<_>>().join(", ");
+            let request = format!("to {}", browser_extensions::join_words(permissions.iter().map(|permission| browser_extensions::permission_words(&permission.to_string()))));
             queue_prompt(&self.ivars().shared, &self.ivars().store, context, request, Prompt::Permissions(reply.copy(), permissions.retain()));
         }
 
@@ -1327,8 +1384,8 @@ define_class!(
             context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(NonNull<NSSet<NSURL>>, *mut NSDate)>,
         ) {
-            let request = urls.iter().filter_map(|url| url.host()).map(|host| host.to_string()).collect::<Vec<_>>().join(", ");
-            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("access to {request}"), Prompt::Urls(reply.copy(), urls.retain()));
+            let request = browser_extensions::join_words(urls.iter().filter_map(|url| url.host()).map(|host| host.to_string()));
+            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("to read and change data on {request}"), Prompt::Urls(reply.copy(), urls.retain()));
         }
 
         #[unsafe(method(webExtensionController:promptForPermissionMatchPatterns:inTab:forExtensionContext:completionHandler:))]
@@ -1340,8 +1397,8 @@ define_class!(
             context: &WKWebExtensionContext,
             reply: &DynBlock<dyn Fn(NonNull<NSSet<WKWebExtensionMatchPattern>>, *mut NSDate)>,
         ) {
-            let request = patterns.iter().map(|pattern| unsafe { pattern.string() }.to_string()).collect::<Vec<_>>().join(", ");
-            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("access to {request}"), Prompt::Patterns(reply.copy(), patterns.retain()));
+            let request = browser_extensions::join_words(patterns.iter().map(|pattern| browser_extensions::pattern_words(&unsafe { pattern.string() }.to_string())));
+            queue_prompt(&self.ivars().shared, &self.ivars().store, context, format!("to read and change data on {request}"), Prompt::Patterns(reply.copy(), patterns.retain()));
         }
 
         #[unsafe(method(webExtensionController:didUpdateAction:forExtensionContext:))]

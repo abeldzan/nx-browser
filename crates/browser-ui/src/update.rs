@@ -26,6 +26,20 @@ pub(crate) enum Status {
 
 thread_local! {
     static STATUS: RefCell<Status> = RefCell::default();
+    /// When the last check (background or manual) got an answer, for Settings ▸ About.
+    static CHECKED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// "Last checked 5 minutes ago", or None before the first check this run.
+pub(crate) fn last_checked() -> Option<String> {
+    let minutes = CHECKED.get()?.elapsed().as_secs() / 60;
+    Some(match minutes {
+        0 => "Last checked just now".into(),
+        1 => "Last checked a minute ago".into(),
+        2..=59 => format!("Last checked {minutes} minutes ago"),
+        60..=119 => "Last checked an hour ago".into(),
+        _ => format!("Last checked {} hours ago", minutes / 60),
+    })
 }
 
 /// Sets up the status; with `enabled`, also the menu item and the periodic background check.
@@ -102,6 +116,7 @@ pub(crate) fn check(manual: bool) {
             Err(error) => Status::Failed(error.to_string()),
         };
         main.exec_async(move || {
+            CHECKED.set(Some(std::time::Instant::now()));
             if let (true, Status::Failed(message)) = (manual, &status) {
                 toast(message.clone());
             }
@@ -115,6 +130,10 @@ pub(crate) fn restart() {
     let Status::Ready { app, .. } = status() else {
         return;
     };
+    // Before the updater starts: it would swap the app in whenever the app next quits.
+    if !crate::confirm_quit() {
+        return;
+    }
     match update::relaunch_into(&app) {
         Ok(()) => browser_engine_macos::quit(),
         Err(error) => toast(error.to_string()),
