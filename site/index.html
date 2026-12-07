@@ -3,338 +3,682 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NxBrowser — a keyboard-first browser for macOS</title>
-<meta name="description" content="A fast, keyboard-first web browser for macOS, written in Rust. Tiling windows, spaces, isolated profiles, Chrome extensions and a built-in terminal.">
+<title>NxBrowser — pages tile like your window manager</title>
+<meta name="description" content="NxBrowser is a keyboard-first web browser for macOS, written in Rust. Tiling windows and spaces, a ⌘K palette, a real terminal, Chrome extensions and isolated profiles, on native AppKit and Safari's WebKit.">
+<meta name="theme-color" content="#0b0b0c">
 <meta property="og:title" content="NxBrowser">
-<meta property="og:description" content="A fast, keyboard-first web browser for macOS, written in Rust.">
-<meta property="og:image" content="img/hero.webp">
+<meta property="og:description" content="A keyboard-first browser for macOS where pages tile like your window manager.">
+<meta property="og:image" content="https://nx.abeldzan.dev/img/hero.webp">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Mono:wght@700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="preload" href="fonts/mona-sans.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+@font-face {
+  font-family: "Mona Sans";
+  src: url(fonts/mona-sans.woff2) format("woff2");
+  font-weight: 200 900;
+  font-stretch: 75% 125%;
+  font-display: swap;
+}
 :root {
-  --paper: #121418;
-  --paper-2: #1d2027;
-  --ink: #f4f1e7;
-  --muted: #a3a097;
-  --night: #0a0b0d;
-  --rule: #353943;
-  --blue: #0088ff;
-  --blue-ink: #0062c4;
-  --red: #ff503e; --yellow: #ffdc38; --green: #39e88e;
-  --pixel: "Space Mono", ui-monospace, monospace;
-  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, monospace;
-  --shadow: 5px 5px 0 var(--ink);
+  color-scheme: dark;
+  --stage: #0b0b0c;
+  --tile: #161618;
+  --tile-2: #1d1d20;
+  --bar: #222226;
+  --line: rgb(255 255 255 / .08);
+  --ink: #f4f4f1;
+  --muted: #a1a1a6;
+  --blue: #0a84ff;
+  --blue-ink: #4aa3ff;
+  --blue-fill: #0071e3;
+  --green: #30d158;
+  --gap: 10px;
+  --r: 14px;
+  --ease: cubic-bezier(.16, 1, .3, 1);
+  --sans: "Mona Sans", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, monospace;
 }
 * { box-sizing: border-box; }
-html { scroll-behavior: smooth; }
-body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.65 var(--mono); -webkit-font-smoothing: antialiased; }
-a { color: inherit; }
-img { max-width: 100%; height: auto; display: block; }
-.wrap { width: min(1180px, 100% - 32px); margin-inline: auto; }
-h1, h2, h3 { font-family: var(--pixel); font-weight: 700; letter-spacing: -0.02em; }
+html { background: var(--stage); scroll-behavior: smooth; }
+body { margin: 0; padding-bottom: 76px; background: var(--stage); color: var(--ink); font: 400 17px/1.55 var(--sans); -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+::selection { background: rgb(10 132 255 / .45); color: #fff; }
+:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; border-radius: 6px; }
+html { scrollbar-color: #3a3a3e var(--stage); }
+a { color: inherit; text-underline-offset: .2em; text-decoration-thickness: 1px; }
+img { display: block; max-width: 100%; }
+h1, h2, h3 { margin: 0; font-weight: 700; letter-spacing: -.03em; text-wrap: balance; }
+h1 { font-size: clamp(44px, 6.1vw, 92px); line-height: .98; font-stretch: 92%; letter-spacing: -.04em; }
+h2 { font-size: clamp(32px, 3.6vw, 52px); line-height: 1.04; font-stretch: 95%; }
+h3 { font-size: 21px; line-height: 1.2; letter-spacing: -.015em; }
+p { margin: 0; text-wrap: pretty; }
+.muted { color: var(--muted); }
+kbd { font: 500 .86em var(--sans); padding: .12em .45em; border-radius: 6px; background: #2a2a2e; box-shadow: inset 0 -1px 0 rgb(0 0 0 / .5), inset 0 1px 0 rgb(255 255 255 / .06); white-space: nowrap; }
+code { font: .9em var(--mono); }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
-/* retro bits */
-.dots { display: inline-flex; gap: 6px; flex: none; }
-.dots i { width: 11px; height: 11px; border-radius: 50%; border: 2px solid var(--ink); background: var(--red); }
-.dots i:nth-child(2) { background: var(--yellow); }
-.dots i:nth-child(3) { background: var(--green); }
-.win { background: var(--paper); border: 2px solid var(--ink); border-radius: 10px; box-shadow: var(--shadow); overflow: hidden; }
-.bar { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 2px solid var(--ink); background: var(--paper-2); font-size: 13px; }
-.bar > span:last-child { text-align: center; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.btn { display: inline-flex; align-items: center; gap: 8px; padding: 9px 18px; border: 2px solid var(--ink); border-radius: 8px; background: var(--paper); box-shadow: 3px 3px 0 var(--ink); font: 600 15px var(--mono); text-decoration: none; color: var(--ink); cursor: pointer; transition: transform .08s, box-shadow .08s; }
-.btn:hover { transform: translate(-1px, -1px); box-shadow: 4px 4px 0 var(--ink); }
-.btn:active { transform: translate(3px, 3px); box-shadow: 0 0 0 var(--ink); }
-.btn.primary { background: var(--blue); color: #fff; }
-:root { color-scheme: dark; }
-kbd { font: 600 .82em var(--mono); padding: 1px 7px; border: 2px solid var(--ink); border-bottom-width: 4px; border-radius: 6px; background: var(--paper-2); white-space: nowrap; }
-code { font-family: var(--mono); background: var(--paper-2); padding: 1px 5px; border-radius: 4px; }
+/* tiles: the page is a set of spaces cut into windows */
+.space { padding: var(--gap); display: grid; gap: var(--gap); }
+.tile { position: relative; background: var(--tile); border-radius: var(--r); overflow: hidden; min-width: 0; box-shadow: inset 0 0 0 1px var(--line); transition: box-shadow .35s var(--ease); }
+.tile.focus { box-shadow: inset 0 0 0 2px var(--blue); }
+.bar { display: flex; align-items: center; gap: 10px; height: 38px; padding: 0 14px; background: var(--bar); font-size: 13px; color: var(--muted); white-space: nowrap; }
+.bar .url { overflow: hidden; text-overflow: ellipsis; }
+.bar svg { flex: none; opacity: .7; }
+.pad { padding: clamp(24px, 3.2vw, 48px); }
+.shot { position: absolute; inset: 38px 0 0; }
+.shot img { width: clamp(640px, 68vw, 1000px); max-width: none; height: auto; }
+.app-tile .shot img { width: 100%; }
 
-/* nav */
-nav { position: sticky; top: 0; z-index: 10; background: var(--paper); border-bottom: 2px solid var(--rule); }
-nav .wrap { display: flex; align-items: center; gap: 28px; height: 64px; }
-.brand { display: flex; align-items: center; gap: 10px; font: 700 20px var(--pixel); text-decoration: none; }
-.brand img { width: 32px; height: 32px; }
-nav .links { display: flex; align-items: center; gap: 26px; margin-left: auto; font-size: 15px; font-weight: 500; }
-nav .links a:not(.btn) { text-decoration: none; padding: 4px 0; border-bottom: 2px solid transparent; }
-nav .links a:not(.btn):hover { border-color: var(--ink); }
+/* buttons */
+.btn { display: inline-flex; align-items: center; gap: 9px; height: 48px; padding: 0 20px; border-radius: 11px; border: 0; background: #2c2c30; color: var(--ink); font: 600 16px var(--sans); text-decoration: none; cursor: pointer; transition: background .2s, transform .2s var(--ease); }
+.btn:hover { background: #38383d; }
+.btn:active { transform: scale(.97); }
+.btn.primary { background: var(--blue-fill); color: #fff; }
+.btn.primary:hover { background: #0062c4; }
+.btn .count { padding-left: 10px; margin-left: 2px; border-left: 1px solid rgb(255 255 255 / .16); color: var(--muted); font-variant-numeric: tabular-nums; }
+.btn .count:empty { display: none; }
+.btns { display: flex; flex-wrap: wrap; gap: 10px; }
 
-/* hero */
-.hero { padding: 80px 0 24px; text-align: center; }
-.hero .icon { width: 120px; height: 120px; margin: 0 auto 36px; filter: drop-shadow(6px 6px 0 var(--blue)); }
-h1 { font-size: clamp(36px, 5.6vw, 70px); line-height: 1.28; margin: 0 auto 22px; max-width: 17ch; }
-h1 em { font-style: normal; background: var(--blue); color: #fff; padding: 0 .18em; box-decoration-break: clone; -webkit-box-decoration-break: clone; }
-.lede { font-size: clamp(16px, 1.8vw, 18px); color: var(--muted); max-width: 68ch; text-wrap: balance; margin: 0 auto 40px; }
-.cta-row { display: flex; gap: 14px; justify-content: center; flex-wrap: wrap; margin-top: 22px; }
-.meta { margin-top: 20px; font-size: 13px; color: var(--muted); }
+/* install command */
+.cmd { display: flex; align-items: center; gap: 12px; height: 54px; padding: 0 8px 0 18px; border-radius: 11px; background: var(--stage); box-shadow: inset 0 0 0 1px var(--line); max-width: 560px; }
+.cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; scrollbar-width: none; font-size: 15px; color: #e6e6e1; }
+.cmd code::-webkit-scrollbar { display: none; }
+.cmd code b { color: var(--green); font-weight: 400; user-select: none; margin-right: 10px; }
+.copy { flex: none; height: 38px; padding: 0 14px; border: 0; border-radius: 8px; background: #2c2c30; color: var(--ink); font: 600 14px var(--sans); cursor: pointer; transition: background .2s; }
+.copy:hover { background: #38383d; }
+.copy[data-done] { background: rgb(48 209 88 / .18); color: var(--green); }
 
-/* terminal install box */
-.term { max-width: 600px; margin: 0 auto; text-align: left; }
-.term .body { display: flex; align-items: center; gap: 12px; background: var(--night); color: var(--ink); padding: 14px 14px 14px 18px; }
-.term code { flex: 1; min-width: 0; background: none; padding: 0; overflow-x: auto; white-space: nowrap; scrollbar-width: none; font-size: 15px; }
-.term code::-webkit-scrollbar { display: none; }
-.term .prompt { color: var(--green); user-select: none; margin-right: 10px; }
-.copy { flex: none; border: 2px solid var(--ink); border-radius: 6px; background: transparent; color: var(--ink); padding: 4px 12px; font: 600 13px var(--mono); cursor: pointer; }
-.copy:hover { background: var(--ink); color: var(--night); }
+/* hero: opens as one window, then splits into three */
+.hero { min-height: min(max(640px, 100svh), 1100px); grid-template-columns: 1.05fr 1fr; grid-template-rows: 1.75fr 1fr; animation: split-cols 1.1s .15s var(--ease) both; }
+.hero > .tile:nth-child(3) { animation: fade-in .6s .7s var(--ease) both; }
+.hero > .tile:nth-child(2) { animation: fade-in .6s .35s var(--ease) both; }
+@keyframes split-cols { from { grid-template-columns: 1fr 0fr; } }
+@keyframes fade-in { from { opacity: 0; filter: blur(8px); } }
+.lead { grid-row: 1 / 3; display: flex; flex-direction: column; }
+.lead nav { display: flex; align-items: center; gap: 26px; font-size: 15px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: -.01em; text-decoration: none; }
+.brand img { width: 28px; height: 28px; }
+.lead nav .links { display: flex; gap: 24px; margin-left: auto; color: var(--muted); }
+.lead nav .links a { text-decoration: none; transition: color .2s; }
+.lead nav .links a:hover { color: var(--ink); }
+.lead .body { margin: auto 0; padding: 56px 0 40px; }
+.lead h1 { max-width: 11ch; }
+.lead h1 span { color: var(--blue-ink); }
+.lead .lede { font-size: clamp(17px, 1.45vw, 21px); color: var(--muted); max-width: 40ch; margin: 26px 0 34px; }
+.lead .btns { margin-top: 12px; }
+.lead .meta { font-size: 14px; color: var(--muted); }
+.lead .meta kbd { font-size: 12px; }
+.term { background: #0e0e10; }
+.term pre { margin: 0; padding: 16px 18px; font: 14px/1.65 var(--mono); color: #d8d8d2; white-space: pre-wrap; word-break: break-all; }
+.term pre .p { color: var(--green); }
+.term pre .dim { color: #8b8b90; }
+.caret { display: inline-block; width: .6em; height: 1.15em; vertical-align: -.2em; background: var(--ink); animation: blink 1.1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+.hint { position: absolute; right: 14px; bottom: 14px; display: flex; gap: 8px; align-items: center; padding: 7px 10px; border-radius: 9px; background: rgb(11 11 12 / .72); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); font-size: 13px; color: var(--muted); }
 
-/* screenshots: hard shadow that follows the window's rounded corners */
-.shot { margin-top: 64px; }
-.shot img, .feature img { filter: drop-shadow(8px 8px 0 var(--blue)); }
+/* floating mini nav once the hero is gone */
+.mini { position: fixed; z-index: 20; bottom: 16px; width: max-content; left: 50%; display: flex; align-items: center; gap: 18px; padding: 6px 6px 6px 14px; border-radius: 13px; background: rgb(22 22 24 / .78); backdrop-filter: blur(18px) saturate(1.4); -webkit-backdrop-filter: blur(18px) saturate(1.4); box-shadow: inset 0 0 0 1px var(--line), 0 12px 40px rgb(0 0 0 / .45); translate: -50% 160%; transition: translate .5s var(--ease); }
+.mini.show { translate: -50% 0; }
+.mini .brand { font-size: 15px; }
+.mini .brand img { width: 22px; height: 22px; }
+.mini a:not(.brand):not(.btn) { font-size: 14px; color: var(--muted); text-decoration: none; }
+.mini a:not(.brand):not(.btn):hover { color: var(--ink); }
+.mini .btn { height: 36px; padding: 0 14px; font-size: 14px; border-radius: 9px; }
 
-/* sections */
-section { padding: 104px 0; }
-section + section { border-top: 2px solid var(--rule); }
-.tag { display: inline-block; font: 700 13px var(--pixel); text-transform: uppercase; letter-spacing: .04em; background: var(--ink); color: var(--paper); padding: 3px 10px; border-radius: 4px; margin-bottom: 18px; }
-h2 { font-size: clamp(28px, 3.6vw, 42px); line-height: 1.15; margin: 0 0 18px; }
-.section-head { max-width: 700px; margin-bottom: 52px; }
-.section-head p { color: var(--muted); margin: 0; font-size: 17px; }
-.feature { display: grid; grid-template-columns: 5fr 7fr; gap: 64px; align-items: center; }
-.feature + .feature { margin-top: 128px; }
-.feature.flip { grid-template-columns: 7fr 5fr; }
-.feature.flip .copy-col { order: 2; }
-.feature p { color: var(--muted); margin: 0 0 20px; }
-.feature ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
-.feature li { padding-left: 24px; position: relative; font-size: 15px; }
-.feature li::before { content: "▸"; position: absolute; left: 2px; color: var(--blue); }
+/* the tour: one sticky space whose split tree changes as you scroll */
+.tour { position: relative; }
+.tour .steps { position: relative; }
+.tour .step { height: 90vh; }
+.tour .step:first-child { height: 50vh; }
+.tour .sticky { position: sticky; top: 0; height: 100svh; grid-template-columns: minmax(300px, 1fr) 2.2fr; }
+.caption { display: flex; flex-direction: column; justify-content: space-between; }
+.caption .items { position: relative; flex: 1; display: grid; align-items: center; }
+.caption .item { grid-area: 1 / 1; opacity: 0; translate: 0 18px; filter: blur(6px); transition: opacity .5s var(--ease), translate .7s var(--ease), filter .5s var(--ease); pointer-events: none; }
+.caption .item.on { opacity: 1; translate: 0 0; filter: none; pointer-events: auto; }
+.caption .item p { color: var(--muted); margin-top: 18px; font-size: 18px; max-width: 34ch; }
+.caption .item .keys { margin-top: 22px; display: flex; gap: 8px; flex-wrap: wrap; }
+.progress { display: flex; gap: 6px; }
+.progress i { height: 4px; flex: 1; border-radius: 2px; background: #2c2c30; transition: background .4s; }
+.progress i.on { background: var(--blue); }
+.stage { position: relative; background: var(--stage); border-radius: var(--r); overflow: hidden; box-shadow: none; }
+.layer { position: absolute; inset: 0; transition: translate .9s var(--ease); }
+.layer.next { translate: 104% 0; }
+.win { position: absolute; left: calc(var(--x) * 1% + var(--gap) / 2); top: calc(var(--y) * 1% + var(--gap) / 2); width: calc(var(--w) * 1% - var(--gap)); height: calc(var(--h) * 1% - var(--gap)); transition: left .8s var(--ease), top .8s var(--ease), width .8s var(--ease), height .8s var(--ease), opacity .5s var(--ease), box-shadow .4s var(--ease); }
+.win.gone { opacity: 0; }
+.stage.floating .win { box-shadow: inset 0 0 0 1px var(--line), 0 18px 50px rgb(0 0 0 / .6); }
+.stage.floating .win.focus { box-shadow: inset 0 0 0 2px var(--blue), 0 18px 50px rgb(0 0 0 / .6); }
+.stage .win:nth-child(2) { z-index: 2; }
+.stage .win:nth-child(3) { z-index: 3; }
+.stage .term pre { font-size: 13px; }
 
 /* palette */
-.palette .body { padding: 8px; font-size: 15px; }
-.palette .q { padding: 12px 12px 14px; border-bottom: 2px dashed var(--ink); margin-bottom: 8px; color: var(--muted); }
-.palette .row { display: flex; justify-content: space-between; gap: 16px; padding: 9px 12px; border-radius: 6px; }
-.palette .row b { font-weight: 600; }
-.palette .row span { color: var(--muted); text-align: right; font-size: 14px; }
-.palette .row.on { background: var(--blue); color: #fff; }
-.palette .row.on span { color: #fff; }
+.pal-space { grid-template-columns: 1fr 1.6fr; min-height: 760px; }
+.pal-copy { display: flex; flex-direction: column; justify-content: center; gap: 22px; }
+.pal-copy p { color: var(--muted); font-size: 18px; max-width: 38ch; }
+.pal-copy ul { list-style: none; padding: 0; margin: 6px 0 0; display: grid; gap: 12px; font-size: 16px; color: var(--muted); }
+.pal-copy li b { color: var(--ink); font-weight: 600; }
+.pal-copy code { color: var(--ink); }
+.pal-stage { display: grid; place-items: center; padding: 40px; background: var(--tile) url(img/home.webp) center / cover; }
+.pal-stage::before { content: ""; position: absolute; inset: 0; background: rgb(11 11 12 / .45); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+.palette { position: relative; width: min(620px, 100%); border-radius: 16px; background: rgb(30 30 33 / .82); backdrop-filter: blur(28px) saturate(1.6); -webkit-backdrop-filter: blur(28px) saturate(1.6); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .1), 0 30px 80px rgb(0 0 0 / .6); overflow: hidden; }
+.palette label { display: flex; align-items: center; gap: 12px; padding: 0 18px; height: 60px; border-bottom: 1px solid var(--line); }
+.palette input { flex: 1; min-width: 0; background: none; border: 0; outline: 0; color: var(--ink); font: 400 19px var(--sans); caret-color: var(--blue); }
+.palette input::placeholder { color: #8b8b90; }
+.palette ul { list-style: none; margin: 0; padding: 8px; min-height: 336px; }
+.palette li { display: flex; align-items: center; gap: 14px; height: 46px; padding: 0 12px; border-radius: 9px; cursor: pointer; font-size: 16px; }
+.palette li .ico { flex: none; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 7px; background: #2c2c30; color: var(--muted); overflow: hidden; }
+.palette li .ico img { width: 26px; height: 26px; }
+.palette li .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette li .k { color: var(--muted); font-size: 14px; white-space: nowrap; }
+.palette li.on { background: var(--blue-fill); }
+.palette li.on .ico { background: rgb(255 255 255 / .2); color: #fff; }
+.palette li.on .k { color: rgb(255 255 255 / .85); }
+.palette .empty { padding: 14px 12px; color: var(--muted); font-size: 15px; }
+.palette .foot { display: flex; justify-content: space-between; gap: 12px; padding: 10px 18px; border-top: 1px solid var(--line); font-size: 13px; color: var(--muted); }
 
-/* cards */
-.grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 28px; }
-.card .body { padding: 22px 24px 26px; }
-.card h3 { margin: 0 0 8px; font-size: 19px; line-height: 1.3; }
-.card p { margin: 0; color: var(--muted); font-size: 14.5px; }
+/* the rest: an uneven split tree, never a row of equal cards */
+.head-space { padding-top: clamp(80px, 10vw, 140px); }
+.head-space .tile { background: none; box-shadow: none; }
+.head-space p { color: var(--muted); font-size: 18px; margin-top: 16px; max-width: 52ch; }
+.mosaic { grid-template-columns: repeat(12, 1fr); grid-auto-rows: minmax(150px, auto); grid-template-areas:
+  "term term term term term term term ext  ext  ext  ext  ext"
+  "term term term term term term term prof prof prof prof prof"
+  "home home home home home pass pass pass blok blok blok blok"
+  "home home home home home lite lite lite lite lite lite lite"
+  "perf perf perf perf perf perf sess sess sess sess sess sess"; }
+.mosaic .tile { display: flex; flex-direction: column; }
+.mosaic .txt { padding: 26px 28px 28px; }
+.mosaic .txt p { color: var(--muted); font-size: 16px; margin-top: 10px; max-width: 52ch; }
+.mosaic .pic { position: relative; flex: 1; min-height: 260px; margin: 0 14px 14px; border-radius: 9px; overflow: hidden; background: var(--tile-2); }
+.mosaic .pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: left top; }
+.m-term { grid-area: term; } .m-ext { grid-area: ext; } .m-prof { grid-area: prof; } .m-home { grid-area: home; }
+.m-pass { grid-area: pass; } .m-blok { grid-area: blok; } .m-lite { grid-area: lite; } .m-perf { grid-area: perf; } .m-sess { grid-area: sess; }
+.m-term .pic { min-height: 380px; }
+.add { margin: 4px 28px 26px; align-self: flex-start; display: inline-flex; align-items: center; gap: 8px; height: 40px; padding: 0 18px; border-radius: 999px; background: #e8eaed; color: #1f1f1f; font: 600 15px var(--sans); }
+.rail { margin: 4px 28px 26px; flex-wrap: wrap; display: flex; gap: 10px; }
+.rail span { display: flex; align-items: center; gap: 8px; height: 38px; padding: 0 14px 0 6px; border-radius: 10px; background: var(--tile-2); font-size: 14px; }
+.rail i { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; font: 700 12px var(--sans); font-style: normal; color: #0b0b0c; }
+.spec { margin: 2px 28px 24px; }
+.spec div { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-height: 44px; border-top: 1px solid var(--line); font-size: 15px; color: var(--muted); }
+.spec b { color: var(--ink); font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+html.js .mosaic .tile { opacity: 0; translate: 0 24px; transition: opacity .7s var(--ease), translate .9s var(--ease); }
+html.js .mosaic .tile.in { opacity: 1; translate: 0 0; }
 
 /* shortcuts */
-.keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 40px; }
-.keys div { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding: 14px 0; border-bottom: 2px dashed var(--rule); font-size: 15px; }
+.keys-space { grid-template-columns: 1fr 2fr; }
+.keys-space .pad:first-child { display: flex; flex-direction: column; justify-content: flex-end; }
+.keys-space .pad:first-child p { color: var(--muted); margin-top: 14px; font-size: 18px; }
+.keys { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0 40px; padding: 28px clamp(24px, 3.2vw, 48px); }
+.keys div { display: flex; justify-content: space-between; align-items: center; gap: 16px; min-height: 54px; border-bottom: 1px solid var(--line); font-size: 16px; }
+.keys div.hit { color: var(--blue-ink); }
 
-/* install band */
-.final { background: var(--blue); color: #fff; text-align: center; }
-.final h2 { font-size: clamp(32px, 4.6vw, 52px); margin-bottom: 10px; }
-.final p { margin: 0 0 36px; }
-.final .term { box-shadow: 6px 6px 0 var(--night); }
-.final .btn { box-shadow: 3px 3px 0 var(--night); border-color: var(--night); }
-.final .btn.primary { background: var(--yellow); color: var(--night); }
-.final .note { font-size: 13px; margin: 24px auto 0; max-width: 60ch; opacity: .9; }
-footer { background: var(--night); color: var(--ink); border-top: 2px solid var(--rule); padding: 28px 0; font-size: 14px; }
-footer .wrap { display: flex; gap: 20px; justify-content: space-between; align-items: center; flex-wrap: wrap; }
-footer .brand { font-size: 17px; }
-footer .brand img { width: 24px; height: 24px; }
+/* close */
+.close { grid-template-columns: 1.5fr 1fr; min-height: 620px; }
+.close .pad { display: flex; flex-direction: column; justify-content: center; gap: 26px; }
+.close h2 { font-size: clamp(40px, 5vw, 76px); letter-spacing: -.04em; }
+.close .note { font-size: 14px; color: var(--muted); max-width: 60ch; }
+.icon-tile { display: grid; place-items: center; background: radial-gradient(120% 90% at 50% 40%, #1f2a3a, var(--tile) 70%); }
+.icon-tile figure { margin: 0; display: grid; justify-items: center; gap: 18px; }
+.icon-tile img { width: min(220px, 50vw); filter: drop-shadow(0 24px 40px rgb(0 0 0 / .55)); }
+.icon-tile figcaption { color: var(--muted); font-size: 15px; font-variant-numeric: tabular-nums; }
+footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; padding: 22px 26px 30px; font-size: 14px; color: var(--muted); }
+footer a { color: var(--muted); }
 
-@media (max-width: 900px) {
-  nav .links a:not(.btn) { display: none; }
-  .feature, .feature.flip { grid-template-columns: 1fr; gap: 36px; }
-  .feature.flip .copy-col { order: 0; }
-  .grid { grid-template-columns: 1fr 1fr; }
-  .keys { grid-template-columns: 1fr 1fr; }
-  section { padding: 76px 0; }
+@media (max-width: 1100px) {
+  .mosaic { grid-template-columns: repeat(6, 1fr); grid-template-areas:
+    "term term term term term term" "ext ext ext prof prof prof" "home home home home home home"
+    "pass pass pass blok blok blok" "lite lite lite lite lite lite" "perf perf perf sess sess sess"; }
+  .keys { grid-template-columns: 1fr; }
 }
-@media (max-width: 600px) {
-  .grid, .keys { grid-template-columns: 1fr; }
-  .hero { padding-top: 52px; }
-  .term code { font-size: 13px; }
-  .shot img, .feature img { filter: drop-shadow(4px 4px 0 var(--blue)); }
+@media (max-width: 860px) {
+  .hero { grid-template-columns: 1fr; grid-template-rows: auto; min-height: 0; animation: none; }
+  .lead { grid-row: auto; }
+  .lead .body { padding: 64px 0 28px; }
+  .lead nav .links a:not(:last-child) { display: none; }
+  .app-tile { aspect-ratio: 16 / 11; }
+  .shot img, .app-tile .shot img { width: 560px; }
+  .shot img.mid { margin-left: calc(50% - 280px); } /* WebKit centres its hero, so the phone slice is taken from the middle */
+  .app-tile .hint { display: none; }
+  .term-tile { min-height: 210px; }
+  .tour .sticky { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
+  .caption .item p { font-size: 16px; }
+  .caption .items { min-height: 210px; }
+  .pal-space, .keys-space, .close { grid-template-columns: 1fr; }
+  .pal-space { min-height: 0; }
+  .pal-stage { padding: 18px; }
+  .palette ul { min-height: 0; }
+  .mosaic { grid-template-columns: 1fr; grid-template-areas: "term" "ext" "prof" "home" "pass" "blok" "lite" "perf" "sess"; }
+  .m-term .pic, .mosaic .pic { min-height: 220px; }
+  .icon-tile { padding: 48px 0; }
+  .mini a:not(.brand):not(.btn) { display: none; }
+  .cmd { height: auto; min-height: 54px; padding: 10px 8px 10px 16px; }
+  .cmd code { white-space: normal; overflow: visible; font-size: 14px; line-height: 1.5; }
 }
-@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } .btn { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { animation: none !important; transition-duration: 0s !important; }
+  html.js .mosaic .tile { opacity: 1; translate: none; }
+}
 </style>
 </head>
 <body>
 
-<nav>
-  <div class="wrap">
-    <a class="brand" href="#"><img src="icon.svg" alt="">NxBrowser</a>
-    <div class="links">
-      <a href="#features">Features</a>
-      <a href="#shortcuts">Shortcuts</a>
-      <a href="https://github.com/abeldzan/nx-browser">GitHub</a>
-      <a class="btn primary" href="#install">Install</a>
-    </div>
-  </div>
-</nav>
+<div class="mini" id="mini" aria-hidden="true">
+  <a class="brand" href="#top" tabindex="-1"><img src="icon.svg" alt="">NxBrowser</a>
+  <a href="#tiling" tabindex="-1">Tiling</a>
+  <a href="#palette" tabindex="-1">Palette</a>
+  <a href="#shortcuts" tabindex="-1">Shortcuts</a>
+  <a class="btn primary" href="#install" tabindex="-1">Install</a>
+</div>
 
-<header class="hero">
-  <div class="wrap">
-    <img class="icon" src="icon.svg" alt="NxBrowser icon">
-    <h1>The browser that tiles like your <em>window manager</em></h1>
-    <p class="lede">NxBrowser is a fast, keyboard-first web browser for macOS, written in Rust. GPU-drawn interface, Safari's WebKit engine, Chrome extensions, isolated profiles and a real terminal built in.</p>
-    <div class="win term">
-      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>zsh</span></div>
-      <div class="body"><code><span class="prompt">$</span>brew install --cask abeldzan/tap/nxbrowser</code><button class="copy" data-copy="brew install --cask abeldzan/tap/nxbrowser">Copy</button></div>
-    </div>
-    <div class="cta-row">
-      <a class="btn" href="https://github.com/abeldzan/nx-browser/releases/latest/download/NxBrowser.dmg">Download .dmg</a>
-      <a class="btn" href="https://github.com/abeldzan/nx-browser">View source</a>
+<header class="space hero" id="top">
+  <div class="tile lead focus pad" data-tile>
+    <nav aria-label="Main">
+      <a class="brand" href="#top"><img src="icon.svg" alt="">NxBrowser</a>
+      <div class="links">
+        <a href="#tiling">Tiling</a>
+        <a href="#palette">Palette</a>
+        <a href="#shortcuts">Shortcuts</a>
+        <a href="https://github.com/abeldzan/nx-browser">GitHub</a>
+      </div>
+    </nav>
+    <div class="body">
+      <h1>Pages tile like your <span>window manager.</span></h1>
+      <p class="lede">NxBrowser is a keyboard-first browser for macOS. Spaces, tiling windows, a ⌘K palette and a real terminal, on native AppKit and Safari's WebKit. Written in Rust.</p>
+      <div class="cmd"><code><b>$</b>brew install --cask abeldzan/tap/nxbrowser</code><button class="copy" type="button" data-copy="brew install --cask abeldzan/tap/nxbrowser">Copy</button></div>
+      <div class="btns">
+        <a class="btn primary" href="https://github.com/abeldzan/nx-browser/releases/latest/download/NxBrowser.dmg">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v8.5M4.5 7 8 10.5 11.5 7M3 13.5h10"/></svg>
+          Download for Mac</a>
+        <a class="btn" href="https://github.com/abeldzan/nx-browser">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+          Star on GitHub<span class="count" data-stars></span></a>
+      </div>
     </div>
     <p class="meta">Free and open source (MIT) · Apple Silicon · macOS 14 or newer</p>
-    <div class="shot"><img src="img/hero.webp" width="2400" height="1500" alt="NxBrowser with three tiled windows: the GPUI website with three tabs, Hacker News, and a terminal"></div>
+  </div>
+  <div class="tile app-tile" data-tile>
+    <div class="bar"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="6" cy="6" r="5"/><path d="M1 6h10M6 1c1.6 1.4 2.4 3 2.4 5S7.6 9.6 6 11C4.4 9.6 3.6 8 3.6 6S4.4 2.4 6 1"/></svg><span class="url">doc.rust-lang.org/book</span></div>
+    <div class="shot"><img src="img/pane-docs.webp" width="1100" height="1205" alt="The Rust book open in an NxBrowser window"></div>
+    <div class="hint" aria-hidden="true">Move focus <kbd>⌃⌘</kbd><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd></div>
+  </div>
+  <div class="tile term term-tile" data-tile>
+    <div class="bar"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2 3l3 3-3 3M6.5 9.5H10"/></svg><span class="url">zsh — terminal tab</span></div>
+    <pre id="typer" aria-label="Terminal: brew install --cask abeldzan/tap/nxbrowser, then NxBrowser is installed"><span class="p">~ ❯</span> brew install --cask abeldzan/tap/nxbrowser
+<span class="dim">==> Downloading NxBrowser.dmg</span>
+<span class="dim">==> Installing Cask nxbrowser</span>
+<span class="dim">==> Moving App 'NxBrowser.app' to '/Applications/NxBrowser.app'</span>
+🍺  nxbrowser was successfully installed!
+<span class="p">~ ❯</span> <span class="caret"></span></pre>
   </div>
 </header>
 
-<section id="features">
-  <div class="wrap">
-    <div class="feature">
-      <div class="copy-col">
-        <div class="tag">Spaces &amp; windows</div>
-        <h2>Pages are windows. Arrange them however you think.</h2>
-        <p>Every space is a stage. Windows tile automatically as a split tree, or float freely and snap to halves and quarters. Each window can hold its own tabs.</p>
-        <ul>
-          <li>Focus with <kbd>⌃⌘</kbd> + arrows, move with <kbd>⌃⇧⌘</kbd> + arrows</li>
-          <li>Switch spaces with <kbd>⌥⌘←</kbd> <kbd>⌥⌘→</kbd>, or drag one into its own OS window</li>
-          <li>Tear a window off, and drag it back to merge</li>
-          <li><kbd>⌥</kbd>-click a link to peek at it in a floating window</li>
-        </ul>
-      </div>
-      <img src="img/free.webp" width="2400" height="1500" loading="lazy" alt="A floating space with the Rust website, Lobsters and a terminal overlapping">
-    </div>
-
-    <div class="feature flip">
-      <div class="copy-col">
-        <div class="tag">Built-in terminal</div>
-        <h2>Your shell, right next to the docs.</h2>
-        <p>Terminal tabs (<kbd>⌥⌘T</kbd>) run your login shell, tile with your pages and come back in the same folder after a restart.</p>
-        <ul>
-          <li>Built on <code>alacritty_terminal</code></li>
-          <li>Mouse reporting, bracketed paste, kitty graphics images</li>
-          <li>Your choice of font, size, line height, cursor, shell and scrollback</li>
-        </ul>
-      </div>
-      <img src="img/terminal.webp" width="2400" height="1500" loading="lazy" alt="A terminal tab tiled beside the alacritty GitHub repository">
-    </div>
-
-    <div class="feature">
-      <div class="copy-col">
-        <div class="tag">Command palette</div>
-        <h2>One shortcut for everything: <kbd>⌘K</kbd></h2>
-        <p>Search tabs, bookmarks, history, spaces, profiles, extensions and every action. Change settings in place, do quick sums, and search other sites with bangs.</p>
-        <ul>
-          <li>Scopes: <code>@tabs</code> <code>@bookmarks</code> <code>@history</code> <code>@actions</code> <code>@spaces</code></li>
-          <li>Bangs: <code>!yt</code> <code>!gh</code> <code>!w</code> <code>!mdn</code> <code>!crates</code> <code>!claude</code> and 20 more</li>
-          <li>Type <code>12*(3+4)</code> and the answer is copied</li>
-        </ul>
-      </div>
-      <div class="win palette" aria-label="Examples of what you can type in the command palette">
-        <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>⌘K</span></div>
-        <div class="body">
-          <div class="q">search tabs, bookmarks, actions…<span class="cursor">▌</span></div>
-          <div class="row on"><b>!gh gpui</b><span>Search GitHub</span></div>
-          <div class="row"><b>@tabs hacker</b><span>Jump to an open tab</span></div>
-          <div class="row"><b>&gt; dark</b><span>Switch theme</span></div>
-          <div class="row"><b>12*(3+4)</b><span>= 84, copied</span></div>
-          <div class="row"><b>!crates serde</b><span>Search crates.io</span></div>
-          <div class="row"><b>@spaces build</b><span>Switch space</span></div>
-        </div>
+<section class="tour" id="tiling" aria-label="Tiling and spaces">
+  <div class="space sticky">
+    <div class="tile caption pad">
+      <div class="progress" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="items">
+        <div class="item on"><h2>One page, the whole stage.</h2><p>Every page is a window in a space. On its own, it fills the screen.</p></div>
+        <div class="item"><h2>Open another, and it tiles.</h2><p>New windows split the space automatically, the way a tiling window manager splits your desktop. Each window keeps its own tabs.</p><div class="keys"><kbd>⌘T</kbd></div></div>
+        <div class="item"><h2>A split tree, not a tab strip.</h2><p>Open a terminal and the focused window divides again: docs on the left, a page and Claude Code in your shell on the right.</p><div class="keys"><kbd>⌥⌘T</kbd></div></div>
+        <div class="item"><h2>Move without the mouse.</h2><p>⌃⌘ and an arrow moves focus. Add ⇧ and the window itself moves.</p><div class="keys"><kbd>⌃⌘ ←→↑↓</kbd><kbd>⌃⇧⌘ ←→</kbd></div></div>
+        <div class="item"><h2>Or let a space float.</h2><p>Floating spaces let windows overlap and snap to halves and quarters. ⌥-click a link to peek at it in a floating window.</p><div class="keys"><kbd>⌥ click</kbd></div></div>
+        <div class="item"><h2>Spaces keep it all apart.</h2><p>Research in one space, a build in the next. Switch with a keystroke, or drag a space out into its own Mac window and back.</p><div class="keys"><kbd>⌥⌘←</kbd><kbd>⌥⌘→</kbd><kbd>⌃⌘N</kbd></div></div>
       </div>
     </div>
-
-    <div class="feature flip">
-      <div class="copy-col">
-        <div class="tag">Start page</div>
-        <h2>Open a tab, land where you meant to go.</h2>
-        <p>The new-tab page shows your pinned sites, recent visits and bookmarks. Address bar suggestions come from history, bookmarks and your search engine.</p>
-        <ul>
-          <li>DuckDuckGo, Google, Bing, Brave, Startpage or Ecosia</li>
-          <li>History, bookmark and download panels</li>
-          <li>Drag finished downloads straight into a page or Finder</li>
-        </ul>
+    <div class="tile stage" id="stage" aria-hidden="true">
+      <div class="layer" id="layer-a">
+        <div class="tile win" data-w="a"><div class="bar"><span class="url">doc.rust-lang.org/book</span></div><div class="shot"><img src="img/pane-docs.webp" alt="" loading="lazy"></div></div>
+        <div class="tile win" data-w="b"><div class="bar"><span class="url">webkit.org</span></div><div class="shot"><img class="mid" src="img/pane-webkit.webp" alt="" loading="lazy"></div></div>
+        <div class="tile win term" data-w="c"><div class="bar"><span class="url">Claude Code — ~/src/alacritty</span></div><div class="shot"><img src="img/pane-claude.webp" alt="" loading="lazy"></div></div>
       </div>
-      <img src="img/home.webp" width="2400" height="1500" loading="lazy" alt="The new-tab page with pinned and recent sites">
+      <div class="layer next" id="layer-b">
+        <div class="tile win" style="--x:0;--y:0;--w:62;--h:100"><div class="bar"><span class="url">developer.mozilla.org</span></div><div class="shot"><img src="img/pane-mdn.webp" alt="" loading="lazy"></div></div>
+        <div class="tile win focus" style="--x:62;--y:0;--w:38;--h:100"><div class="bar"><span class="url">github.com/alacritty/alacritty</span></div><div class="shot"><img src="img/pane-gh.webp" alt="" loading="lazy"></div></div>
+      </div>
     </div>
+  </div>
+  <div class="steps"><div class="step" data-step="0"></div><div class="step" data-step="1"></div><div class="step" data-step="2"></div><div class="step" data-step="3"></div><div class="step" data-step="4"></div><div class="step" data-step="5"></div></div>
+</section>
 
-    <div class="feature">
-      <div class="copy-col">
-        <div class="tag">Make it yours</div>
-        <h2>Light, dark, any accent.</h2>
-        <p>Pick a theme and accent color, comfortable or compact density, and reduced motion. Every shortcut can be rebound in Settings.</p>
-        <ul>
-          <li>Compact, Safari-style title bar: navigation, tabs and tools in one row</li>
-          <li>Profiles get their own name, icon and color on the profile rail</li>
-        </ul>
-      </div>
-      <img src="img/light.webp" width="2400" height="1500" loading="lazy" alt="Light theme with WebKit.org and MDN tiled side by side">
+<section class="space pal-space" id="palette" aria-labelledby="pal-h">
+  <div class="tile pal-copy pad">
+    <h2 id="pal-h">One shortcut for everything.</h2>
+    <p>⌘K searches your tabs, bookmarks, history, spaces, profiles, extensions and every action. It flips settings in place and does your sums.</p>
+    <ul>
+      <li><b>Scopes</b> <code>@tabs</code> <code>@bookmarks</code> <code>@history</code> <code>@spaces</code> <code>&gt;</code></li>
+      <li><b>Bangs</b> <code>!gh</code> <code>!mdn</code> <code>!crates</code> <code>!docs</code> <code>!claude</code> and 20 more</li>
+      <li><b>Sums</b> type <code>12*(3+4)</code> and the answer is copied</li>
+    </ul>
+  </div>
+  <div class="tile pal-stage">
+    <div class="palette" role="search">
+      <label><svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m12.2 12.2 3.8 3.8"/></svg>
+        <span class="sr">Try the command palette</span>
+        <input id="pal-in" type="text" autocomplete="off" spellcheck="false" placeholder="Search tabs, bookmarks, actions…" aria-controls="pal-list" aria-activedescendant="">
+      </label>
+      <ul id="pal-list" role="listbox" aria-label="Results"></ul>
+      <div class="foot"><span>Bangs and sums work for real here. Tabs are examples.</span><span><kbd>↑</kbd><kbd>↓</kbd> <kbd>↩</kbd></span></div>
     </div>
   </div>
 </section>
 
-<section>
-  <div class="wrap">
-    <div class="section-head">
-      <div class="tag">Everything else</div>
-      <h2>Private, quick, and complete.</h2>
-      <p>The things you expect from a daily browser, built in instead of bolted on.</p>
-    </div>
-    <div class="grid">
-      <div class="win card"><div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>profiles</span></div><div class="body"><h3>Isolated profiles</h3><p>Each profile has its own WebKit data store: cookies, logins, storage and extension data never cross over. Private profiles are wiped at launch.</p></div></div>
-      <div class="win card"><div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>extensions</span></div><div class="body"><h3>Chrome extensions</h3><p>Chrome Web Store extensions, MV2 and MV3, run unmodified on WebKit's native extension runtime. Enabled per profile.</p></div></div>
-      <div class="win card"><div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>passwords</span></div><div class="body"><h3>Password manager</h3><p>AES-256-GCM, key in the Keychain, Touch ID to reveal. Generator, health checks and CSV import/export.</p></div></div>
-      <div class="win card"><div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>blocking</span></div><div class="body"><h3>Ads and trackers blocked</h3><p>Built-in content rules, pop-up blocking, HTTPS-only mode and fraud warnings. Per-site camera and mic permissions.</p></div></div>
-      <div class="win card"><div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>performance</span></div><div class="body"><h3>GPU-rendered</h3><p>Built on GPUI and Metal. Web views are created lazily, and background tabs are suspended so they use no memory.</p></div></div>
-      <div class="win card"><div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>sessions</span></div><div class="body"><h3>Never lose a tab</h3><p>Sessions are saved continuously. A crash or restart brings every window, tab and terminal back. Updates install themselves.</p></div></div>
-    </div>
+<div class="space head-space">
+  <div class="tile pad">
+    <h2>Everything else a daily browser needs.</h2>
+    <p>Built in rather than bolted on, and native all the way down: web views are ordinary AppKit views, so they move in the same frame as the interface.</p>
+  </div>
+</div>
+
+<section class="space mosaic" aria-label="Features">
+  <article class="tile m-term">
+    <div class="bar"><span class="url">Terminal — ~/src/alacritty</span></div>
+    <div class="txt"><h3>A real terminal, tiled with your pages.</h3><p>Terminal tabs run your login shell on <code>alacritty_terminal</code>, with mouse reporting, bracketed paste and kitty graphics. They come back in the same folder after a restart.</p><p>Run Claude Code, Codex or another coding agent in one, and its tab shows the agent's logo with a dot for working, waiting on you, or done.</p></div>
+    <div class="pic"><img src="img/terminal.webp" alt="A terminal tab tiled beside the alacritty repository on GitHub" loading="lazy"></div>
+  </article>
+  <article class="tile m-ext">
+    <div class="bar"><span class="url">chromewebstore.google.com</span></div>
+    <div class="txt"><h3>Chrome extensions, unmodified.</h3><p>MV2 and MV3 extensions from the Chrome Web Store run on WebKit's own extension runtime. The store's button simply reads:</p></div>
+    <span class="add" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M7 2v10M2 7h10"/></svg>Add to NxBrowser</span>
+    <div class="spec"><div>Manifest<b>V2 and V3</b></div><div>Native messaging<b>Password managers and other helpers</b></div><div>Enabled<b>Per profile</b></div></div>
+  </article>
+  <article class="tile m-prof">
+    <div class="bar"><span class="url">Settings › Profiles</span></div>
+    <div class="txt"><h3>Profiles that never touch.</h3><p>Each profile gets its own WebKit data store: cookies, logins, storage and extensions stay apart. Private profiles are wiped at launch.</p></div>
+    <div class="rail" aria-hidden="true"><span><i style="background:#0a84ff">W</i>Work</span><span><i style="background:#30d158">P</i>Personal</span><span><i style="background:#bf5af2"><svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 7s1.8-3.5 5-3.5S12 7 12 7s-1.8 3.5-5 3.5S2 7 2 7Z"/><path d="M2.5 11.5l9-9"/></svg></i>Private</span></div>
+  </article>
+  <article class="tile m-home">
+    <div class="bar"><span class="url">New tab</span></div>
+    <div class="txt"><h3>A start page that knows you.</h3><p>Pinned sites, recent visits and bookmarks on every new tab. Address bar suggestions come from history, bookmarks and your search engine.</p></div>
+    <div class="pic"><img src="img/home.webp" alt="The NxBrowser new tab page with pinned and recent sites" loading="lazy"></div>
+  </article>
+  <article class="tile m-pass">
+    <div class="bar"><span class="url">Settings › Passwords</span></div>
+    <div class="txt"><h3>Passwords, locked to you.</h3><p>Saved when you sign in and filled in next time, with a generator and health checks.</p></div>
+    <div class="spec"><div>Encryption<b>AES-256-GCM</b></div><div>Key<b>macOS Keychain</b></div><div>Reveal and export<b>Touch ID</b></div><div>Import and export<b>CSV</b></div></div>
+  </article>
+  <article class="tile m-blok">
+    <div class="bar"><span class="url">Settings › Privacy</span></div>
+    <div class="txt"><h3>Ads and trackers blocked.</h3><p>WebKit content rules block them before they load, alongside pop-up blocking, HTTPS-only mode and fraud warnings.</p></div>
+    <div class="spec"><div>Blocklist<b>Peter Lowe’s list</b></div><div>Camera and microphone<b>Asked per site</b></div><div>Private profiles<b>Wiped at launch</b></div></div>
+  </article>
+  <article class="tile m-lite">
+    <div class="bar"><span class="url">Settings › Appearance</span></div>
+    <div class="txt"><h3>Light, dark, any accent.</h3><p>Pick a theme and an accent colour. Reduced motion follows macOS. Every shortcut can be rebound.</p></div>
+    <div class="pic"><img src="img/light.webp" alt="NxBrowser in its light theme with two pages tiled side by side" loading="lazy"></div>
+  </article>
+  <article class="tile m-perf">
+    <div class="bar"><span class="url">Settings › Performance</span></div>
+    <div class="txt"><h3>Light on memory.</h3><p>Web views are created only when you open them. Background tabs are suspended and come back with their history and scroll position. Tabs playing sound, using the camera or holding what you typed are never suspended.</p></div>
+    <div class="spec"><div>Suspend background tabs after<b>30 min</b></div><div>Live tabs before the oldest sleeps<b>12</b></div></div>
+  </article>
+  <article class="tile m-sess">
+    <div class="bar"><span class="url">Session</span></div>
+    <div class="txt"><h3>Never lose a tab.</h3><p>Sessions are saved continuously, so a crash or restart brings everything back where it was.</p></div>
+    <div class="spec"><div>Restored<b>Spaces, windows, tabs, terminals</b></div><div>Saved<b>Continuously</b></div><div>Updates<b>Downloaded, then “Restart to Update”</b></div></div>
+  </article>
+</section>
+
+<section class="space keys-space" id="shortcuts" aria-labelledby="keys-h">
+  <div class="tile pad">
+    <h2 id="keys-h">Your hands stay on the keys.</h2>
+    <p>These are the defaults. Every one can be rebound in Settings.</p>
+  </div>
+  <div class="tile keys" id="keys">
+    <div data-k="meta+k"><span>Command palette</span><kbd>⌘K</kbd></div>
+    <div data-k="meta+l"><span>Address bar</span><kbd>⌘L</kbd></div>
+    <div data-k="meta+t"><span>New tab</span><kbd>⌘T</kbd></div>
+    <div data-k="alt+meta+t"><span>New terminal</span><kbd>⌥⌘T</kbd></div>
+    <div data-k="shift+meta+t"><span>Reopen closed tab</span><kbd>⇧⌘T</kbd></div>
+    <div><span>Switch tabs</span><kbd>⌘1 … 9</kbd></div>
+    <div data-k="ctrl+meta+arrow"><span>Focus window</span><kbd>⌃⌘ arrows</kbd></div>
+    <div><span>Move window</span><kbd>⌃⇧⌘ ←→</kbd></div>
+    <div><span>Previous / next space</span><kbd>⌥⌘ ←→</kbd></div>
+    <div><span>New space</span><kbd>⌃⌘N</kbd></div>
+    <div data-k="meta+f"><span>Find in page</span><kbd>⌘F</kbd></div>
+    <div><span>Inspect page</span><kbd>⌥⌘I</kbd></div>
   </div>
 </section>
 
-<section id="shortcuts">
-  <div class="wrap">
-    <div class="section-head">
-      <div class="tag">Keyboard first</div>
-      <h2>Your hands stay on the keys.</h2>
-      <p>These are the defaults. Every one of them can be changed.</p>
-    </div>
-    <div class="keys">
-      <div><span>Command palette</span><kbd>⌘K</kbd></div>
-      <div><span>Address bar</span><kbd>⌘L</kbd></div>
-      <div><span>New tab</span><kbd>⌘T</kbd></div>
-      <div><span>New terminal</span><kbd>⌥⌘T</kbd></div>
-      <div><span>Reopen closed tab</span><kbd>⇧⌘T</kbd></div>
-      <div><span>Switch tabs</span><kbd>⌘1…9</kbd></div>
-      <div><span>Focus window</span><kbd>⌃⌘ arrows</kbd></div>
-      <div><span>Move window</span><kbd>⌃⇧⌘ ←→</kbd></div>
-      <div><span>Next / previous space</span><kbd>⌥⌘ ←→</kbd></div>
-      <div><span>New space</span><kbd>⌃⌘N</kbd></div>
-      <div><span>Find in page</span><kbd>⌘F</kbd></div>
-      <div><span>Inspect page</span><kbd>⌥⌘I</kbd></div>
-    </div>
-  </div>
-</section>
-
-<section class="final" id="install">
-  <div class="wrap">
-    <h2>Install NxBrowser</h2>
-    <p>One line with Homebrew. It keeps itself up to date after that.</p>
-    <div class="win term">
-      <div class="bar"><span class="dots"><i></i><i></i><i></i></span><span>zsh</span></div>
-      <div class="body"><code><span class="prompt">$</span>brew install --cask abeldzan/tap/nxbrowser</code><button class="copy" data-copy="brew install --cask abeldzan/tap/nxbrowser">Copy</button></div>
-    </div>
-    <div class="cta-row">
+<section class="space close" id="install" aria-labelledby="install-h">
+  <div class="tile pad">
+    <h2 id="install-h">Install NxBrowser.</h2>
+    <p class="muted" style="font-size:18px;max-width:44ch">One line with Homebrew. After that it keeps itself up to date.</p>
+    <div class="cmd"><code><b>$</b>brew install --cask abeldzan/tap/nxbrowser</code><button class="copy" type="button" data-copy="brew install --cask abeldzan/tap/nxbrowser">Copy</button></div>
+    <div class="btns">
       <a class="btn primary" href="https://github.com/abeldzan/nx-browser/releases/latest/download/NxBrowser.dmg">Download .dmg</a>
       <a class="btn" href="https://github.com/abeldzan/nx-browser#building-from-source">Build from source</a>
     </div>
-    <p class="note">Apple Silicon, macOS 14 or newer. The app is ad-hoc signed, not notarized; the cask clears the quarantine flag for you.</p>
+    <p class="note">Apple Silicon, macOS 14 or newer. The app is ad-hoc signed, not notarized; the Homebrew cask clears the quarantine flag for you.</p>
+  </div>
+  <div class="tile icon-tile">
+    <figure><img src="icon.svg" alt="The NxBrowser app icon" width="220" height="214"><figcaption data-version>Latest release on GitHub</figcaption></figure>
   </div>
 </section>
 
 <footer>
-  <div class="wrap">
-    <span class="brand"><img src="icon.svg" alt="">NxBrowser</span>
-    <span>MIT license · <a href="https://github.com/abeldzan/nx-browser">github.com/abeldzan/nx-browser</a></span>
-  </div>
+  <span>NxBrowser · MIT license</span>
+  <a href="https://github.com/abeldzan/nx-browser">github.com/abeldzan/nx-browser</a>
 </footer>
 
 <script>
-document.querySelectorAll(".copy").forEach(button => button.addEventListener("click", async () => {
-  try { await navigator.clipboard.writeText(button.dataset.copy); button.textContent = "Copied"; }
-  catch { button.textContent = "Select & copy"; }
-  setTimeout(() => button.textContent = "Copy", 1600);
-}));
+document.documentElement.classList.add("js");
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// Copy the install command.
+for (const button of document.querySelectorAll(".copy")) button.addEventListener("click", async () => {
+  try { await navigator.clipboard.writeText(button.dataset.copy); button.textContent = "Copied"; button.dataset.done = ""; }
+  catch { button.textContent = "Select it"; }
+  setTimeout(() => { button.textContent = "Copy"; delete button.dataset.done; }, 1600);
+});
+
+// Hero: click a tile, or ⌃⌘ + arrow, to move focus like the app does.
+const heroTiles = [...document.querySelectorAll(".hero [data-tile]")];
+const focusTile = tile => heroTiles.forEach(t => t.classList.toggle("focus", t === tile));
+heroTiles.forEach(t => t.addEventListener("pointerdown", () => focusTile(t)));
+const DIRS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+function moveFocus(key) {
+  const from = heroTiles.find(t => t.classList.contains("focus")) || heroTiles[0];
+  const a = from.getBoundingClientRect(), [dx, dy] = DIRS[key];
+  const cx = r => r.left + r.width / 2, cy = r => r.top + r.height / 2;
+  let best = null, bestScore = Infinity;
+  for (const t of heroTiles) {
+    if (t === from) continue;
+    const b = t.getBoundingClientRect(), vx = cx(b) - cx(a), vy = cy(b) - cy(a);
+    const along = vx * dx + vy * dy;
+    if (along <= 0) continue;
+    const score = along + Math.abs(vx * dy + vy * dx) * 2;
+    if (score < bestScore) { bestScore = score; best = t; }
+  }
+  if (best) focusTile(best);
+}
+
+// Hero terminal: type the install once.
+const typer = document.getElementById("typer");
+if (typer && !reduce) {
+  const full = typer.innerHTML, nodes = [];
+  const walk = (node) => node.childNodes.forEach(n => n.nodeType === 3 ? nodes.push([n, n.textContent]) : walk(n));
+  walk(typer);
+  nodes.forEach(([n]) => n.textContent = "");
+  const caret = typer.querySelector(".caret"); if (caret) caret.style.visibility = "hidden";
+  let i = 0, at = 0;
+  const tick = () => {
+    if (i >= nodes.length) { if (caret) caret.style.visibility = ""; return; }
+    const [n, text] = nodes[i];
+    const typing = i < 3; // the command itself is typed, brew's output arrives a line at a time
+    at = typing ? at + 1 : text.length;
+    n.textContent = text.slice(0, at);
+    if (at >= text.length) { i++; at = 0; }
+    setTimeout(tick, typing ? 28 + Math.random() * 40 : 260);
+  };
+  setTimeout(tick, 1300);
+  typer.dataset.full = full;
+}
+
+// Tour: the stage re-splits as each step reaches the middle of the viewport.
+const LAYOUTS = [
+  { a: [0, 0, 100, 100], b: [100, 0, 0, 100, 1], c: [100, 50, 0, 50, 1], focus: "a" },
+  { a: [0, 0, 50, 100], b: [50, 0, 50, 100], c: [100, 50, 0, 50, 1], focus: "b" },
+  { a: [0, 0, 50, 100], b: [50, 0, 50, 56], c: [50, 56, 50, 44], focus: "c" },
+  { a: [50, 0, 50, 100], b: [0, 0, 50, 56], c: [0, 56, 50, 44], focus: "a" },
+  { a: [5, 6, 56, 66], b: [40, 20, 55, 58], c: [14, 50, 48, 44], focus: "c", floating: true },
+  { a: [5, 6, 56, 66], b: [40, 20, 55, 58], c: [14, 50, 48, 44], focus: "c", floating: true, next: true },
+];
+const stage = document.getElementById("stage");
+const wins = Object.fromEntries([...stage.querySelectorAll("[data-w]")].map(w => [w.dataset.w, w]));
+const items = [...document.querySelectorAll(".caption .item")];
+const bars = [...document.querySelectorAll(".progress i")];
+function show(step) {
+  const l = LAYOUTS[step];
+  for (const [k, w] of Object.entries(wins)) {
+    const [x, y, wd, h, gone] = l[k];
+    w.style.setProperty("--x", x); w.style.setProperty("--y", y); w.style.setProperty("--w", wd); w.style.setProperty("--h", h);
+    w.classList.toggle("gone", !!gone);
+    w.classList.toggle("focus", l.focus === k);
+  }
+  stage.classList.toggle("floating", !!l.floating);
+  document.getElementById("layer-a").style.translate = l.next ? "-104% 0" : "";
+  document.getElementById("layer-b").classList.toggle("next", !l.next);
+  items.forEach((it, i) => it.classList.toggle("on", i === step));
+  bars.forEach((b, i) => b.classList.toggle("on", i <= step));
+}
+show(0);
+const stepObserver = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) show(+e.target.dataset.step);
+}, { rootMargin: "-50% 0px -50% 0px" });
+document.querySelectorAll(".step").forEach(s => stepObserver.observe(s));
+
+// Mosaic: tiles settle in once as they reach the viewport.
+const tileObserver = new IntersectionObserver(entries => {
+  for (const e of entries) if (e.isIntersecting) { e.target.classList.add("in"); tileObserver.unobserve(e.target); }
+}, { rootMargin: "0px 0px -8% 0px" });
+document.querySelectorAll(".mosaic .tile").forEach((t, i) => { t.style.transitionDelay = (i % 3) * 70 + "ms"; tileObserver.observe(t); });
+
+// Mini nav appears once the hero has scrolled away.
+const mini = document.getElementById("mini");
+let pastHero = false, atInstall = false;
+const syncMini = () => {
+  const on = pastHero && !atInstall;
+  mini.classList.toggle("show", on);
+  mini.setAttribute("aria-hidden", String(!on));
+  mini.querySelectorAll("a").forEach(a => a.tabIndex = on ? 0 : -1);
+};
+new IntersectionObserver(([e]) => { pastHero = !e.isIntersecting; syncMini(); }).observe(document.querySelector(".hero .lead .body"));
+new IntersectionObserver(([e]) => { atInstall = e.isIntersecting; syncMini(); }, { rootMargin: "0px 0px -15% 0px" }).observe(document.getElementById("install"));
+
+// Palette: a working slice of the real one. Bangs and sums run; tabs and actions are examples.
+const BANGS = [["g","Google","https://www.google.com/search?q=%s"],["yt","YouTube","https://www.youtube.com/results?search_query=%s"],["w","Wikipedia","https://en.wikipedia.org/w/index.php?search=%s"],["gh","GitHub","https://github.com/search?q=%s"],["r","Reddit","https://www.reddit.com/search/?q=%s"],["so","Stack Overflow","https://stackoverflow.com/search?q=%s"],["ddg","DuckDuckGo","https://duckduckgo.com/?q=%s"],["brave","Brave Search","https://search.brave.com/search?q=%s"],["mdn","MDN Web Docs","https://developer.mozilla.org/en-US/search?q=%s"],["npm","npm","https://www.npmjs.com/search?q=%s"],["crates","crates.io","https://crates.io/search?q=%s"],["docs","docs.rs","https://docs.rs/releases/search?query=%s"],["hn","Hacker News","https://hn.algolia.com/?q=%s"],["osm","OpenStreetMap","https://www.openstreetmap.org/search?query=%s"],["wa","Wolfram Alpha","https://www.wolframalpha.com/input?i=%s"],["claude","Claude","https://claude.ai/new?q=%s"]];
+const TABS = [["The Rust Programming Language","doc.rust-lang.org","rust"],["CSS grid layout","developer.mozilla.org","mdn"],["alacritty/alacritty","github.com","github"],["WebKit","webkit.org","webkit"],["Hacker News","news.ycombinator.com","hn"]];
+const ICONS = {
+  action: '<path d="M5.5 3.5a2 2 0 1 0 2 2v7a2 2 0 1 0 2-2h-7a2 2 0 1 0 2 2v-7a2 2 0 1 0-2 2h7a2 2 0 1 0-2-2"/>',
+  space: '<rect x="2.5" y="2.5" width="5" height="11" rx="1.5"/><rect x="9.5" y="2.5" width="4" height="5" rx="1.2"/><rect x="9.5" y="9.5" width="4" height="4" rx="1.2"/>',
+  bang: '<circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.1 3.1"/>',
+  sum: '<rect x="2.5" y="2.5" width="11" height="11" rx="2.5"/><path d="M5.5 6.5h5M5.5 9.5h5"/>',
+};
+const svg = k => `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[k]}</svg>`;
+const ACTIONS = [["New terminal","⌥⌘T"],["New space","⌃⌘N"],["Next space","⌥⌘→"],["Theme: dark","setting"],["Reduced motion","setting"],["HTTPS-only mode","setting"],["Reopen closed tab","⇧⌘T"],["Find in page","⌘F"]];
+const SPACES = [["Research","3 windows"],["Dev","2 windows"],["Reading","1 window"]];
+const palIn = document.getElementById("pal-in"), palList = document.getElementById("pal-list");
+let rows = [], sel = 0, demoing = !reduce;
+
+// Only digits, operators, dots and brackets ever reach Function, so this cannot run arbitrary code.
+function sum(q) {
+  const s = q.replace(/\s+/g, "").replace(/×/g, "*").replace(/÷/g, "/");
+  if (!/^[\d.+\-*/()%^]+$/.test(s) || !/\d[+\-*/%^]/.test(s)) return null;
+  try { const v = Function(`"use strict";return (${s.replace(/\^/g, "**")})`)(); return Number.isFinite(v) ? +v.toPrecision(12) : null; }
+  catch { return null; }
+}
+function results(q) {
+  const t = q.trim(), low = t.toLowerCase();
+  const n = sum(t);
+  if (n !== null) return [{ ico: "sum", t: `${n}`, k: "↩ copies it", run: () => navigator.clipboard?.writeText(String(n)).catch(() => {}) }];
+  const bang = t.split(/\s+/).find(w => w.startsWith("!"));
+  if (bang) {
+    const trig = bang.slice(1).toLowerCase(), query = t.split(/\s+/).filter(w => w !== bang).join(" ");
+    const hits = BANGS.filter(([b]) => b.startsWith(trig)).sort((a, b) => (a[0] === trig ? -1 : 0) - (b[0] === trig ? -1 : 0));
+    return hits.map(([b, name, url]) => ({ ico: "bang", t: query ? `Search ${name} for “${query}”` : name, k: `!${b}`,
+      run: () => window.open(query ? url.replace("%s", encodeURIComponent(query)) : new URL(url).origin, "_blank", "noopener") }));
+  }
+  const scope = (pre, list, ico, map) => { const rest = low.slice(pre.length).trim(); return list.filter(x => x.join(" ").toLowerCase().includes(rest)).map(x => ({ ico, ...map(x) })); };
+  if (low.startsWith("@tabs") || low.startsWith("%")) return scope(low.startsWith("%") ? "%" : "@tabs", TABS, "tab", ([a, b, f]) => ({ t: a, k: b, fav: f }));
+  if (low.startsWith("@spaces")) return scope("@spaces", SPACES, "space", ([a, b]) => ({ t: a, k: b }));
+  if (low.startsWith(">") || low.startsWith("@actions")) return scope(low.startsWith(">") ? ">" : "@actions", ACTIONS, "action", ([a, b]) => ({ t: a, k: b }));
+  const all = [...TABS.map(([a, b, f]) => ({ ico: "tab", t: a, k: b, fav: f })), ...ACTIONS.map(([a, b]) => ({ ico: "action", t: a, k: b })), ...SPACES.map(([a, b]) => ({ ico: "space", t: `Space: ${a}`, k: b }))];
+  return (low ? all.filter(r => (r.t + " " + r.k).toLowerCase().includes(low)) : all).slice(0, 7);
+}
+function render() {
+  rows = results(palIn.value).slice(0, 7);
+  sel = Math.min(sel, Math.max(rows.length - 1, 0));
+  palList.innerHTML = "";
+  if (!rows.length) { const li = document.createElement("li"); li.className = "empty"; li.textContent = "Nothing here. Try !gh, @tabs or 2^10."; palList.append(li); palIn.setAttribute("aria-activedescendant", ""); return; }
+  rows.forEach((r, i) => {
+    const li = document.createElement("li");
+    li.id = "pal-" + i; li.setAttribute("role", "option"); li.setAttribute("aria-selected", String(i === sel));
+    li.className = i === sel ? "on" : "";
+    li.innerHTML = '<span class="ico"></span><span class="t"></span><span class="k"></span>';
+    li.children[0].innerHTML = r.fav ? `<img src="img/fav-${r.fav}.webp" alt="" width="26" height="26">` : svg(r.ico); li.children[1].textContent = r.t; li.children[2].textContent = r.k;
+    li.addEventListener("pointerenter", () => { sel = i; paint(); });
+    li.addEventListener("click", () => { sel = i; run(); });
+    palList.append(li);
+  });
+  palIn.setAttribute("aria-activedescendant", "pal-" + sel);
+}
+function paint() { [...palList.children].forEach((li, i) => { li.classList.toggle("on", i === sel); li.setAttribute("aria-selected", String(i === sel)); }); palIn.setAttribute("aria-activedescendant", rows.length ? "pal-" + sel : ""); }
+function run() { const r = rows[sel]; if (!r || !r.run) return; r.run(); if (r.ico === "sum") { const k = palList.querySelector(".on .k"); if (k) k.textContent = "Copied"; } }
+const stopDemo = () => { if (demoing) { demoing = false; palIn.value = ""; render(); } };
+palIn.addEventListener("focus", stopDemo);
+palIn.addEventListener("input", () => { sel = 0; render(); });
+palIn.addEventListener("keydown", e => {
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") { e.preventDefault(); if (rows.length) { sel = (sel + (e.key === "ArrowDown" ? 1 : rows.length - 1)) % rows.length; paint(); } }
+  else if (e.key === "Enter") { e.preventDefault(); run(); }
+  else if (e.key === "Escape") { palIn.value = ""; sel = 0; render(); palIn.blur(); }
+});
+render();
+
+// Until someone types, the palette shows what it does by typing a few queries itself.
+if (demoing) {
+  const QUERIES = ["12*(3+4)", "!gh gpui", "@tabs rust", "> theme", "!claude hello", "2^10"];
+  let q = 0;
+  const typeOne = () => {
+    if (!demoing) return;
+    const text = QUERIES[q++ % QUERIES.length];
+    let i = 0;
+    palIn.value = ""; render();
+    const step = () => {
+      if (!demoing) return;
+      palIn.value = text.slice(0, ++i); sel = 0; render();
+      if (i < text.length) setTimeout(step, 70 + Math.random() * 60); else setTimeout(typeOne, 2200);
+    };
+    step();
+  };
+  new IntersectionObserver(([e], o) => { if (e.isIntersecting) { o.disconnect(); setTimeout(typeOne, 400); } }).observe(palIn);
+}
+
+// Keys pressed on the page light up their row; ⌘K jumps to the palette, ⌃⌘ + arrows moves hero focus.
+const keyRows = [...document.querySelectorAll("#keys [data-k]")];
+document.addEventListener("keydown", e => {
+  const arrow = e.key.startsWith("Arrow");
+  if (e.ctrlKey && e.metaKey && arrow && DIRS[e.key]) { e.preventDefault(); moveFocus(e.key); }
+  const id = [e.ctrlKey && "ctrl", e.altKey && "alt", e.shiftKey && "shift", e.metaKey && "meta"].filter(Boolean).join("+") + "+" + (arrow ? "arrow" : e.key.toLowerCase());
+  const row = keyRows.find(r => r.dataset.k === id);
+  if (row) { row.classList.add("hit"); setTimeout(() => row.classList.remove("hit"), 900); }
+  if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    document.getElementById("palette").scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "center" });
+    palIn.focus({ preventScroll: true });
+  }
+});
+
+// Live numbers from GitHub; the page reads fine without them.
+fetch("https://api.github.com/repos/abeldzan/nx-browser").then(r => r.ok ? r.json() : null).then(repo => {
+  if (!repo || !(repo.stargazers_count > 0)) return;
+  const n = repo.stargazers_count;
+  document.querySelectorAll("[data-stars]").forEach(el => el.textContent = n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, "") + "k" : String(n));
+}).catch(() => {});
+fetch("https://api.github.com/repos/abeldzan/nx-browser/releases/latest").then(r => r.ok ? r.json() : null).then(rel => {
+  if (!rel || !rel.tag_name) return;
+  const when = rel.published_at ? new Date(rel.published_at).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "";
+  document.querySelector("[data-version]").textContent = `Latest: ${rel.tag_name}${when ? " · " + when : ""}`;
+}).catch(() => {});
 </script>
 </body>
 </html>
